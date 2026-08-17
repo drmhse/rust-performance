@@ -18,7 +18,24 @@ directory went from 23.77 seconds to 0.47 seconds on an Apple M4.
 The no-op column is what cargo costs when it decides an already-built directory
 needs nothing. That is the floor any caching approach can reach.
 
-Full write-up: <https://www.drmhse.com/posts/cutting-a-cold-cargo-check-from-24-seconds-to-half-a-second/>
+Full write-up, including the four ideas that failed and why:
+<https://www.drmhse.com/posts/cutting-a-cold-cargo-check-from-24-seconds-to-half-a-second/>
+
+## Repository layout
+
+| path | contents |
+|---|---|
+| `patches/` | the two patches, the upstream commits they apply to, and what each new file does |
+| `harness/` | the benchmark and correctness scripts, all driven by environment variables |
+| `experiments/` | standalone reproductions of single findings, plus the generators they need |
+| `results/` | every measurement, with the hardware and compiler that produced it |
+
+Branches carrying the same work, ready for review or a pull request:
+
+| repository | branch |
+|---|---|
+| <https://github.com/drmhse/cargo> | `rust-performance` |
+| <https://github.com/drmhse/rust> | `rust-performance` |
 
 ## What the patches add
 
@@ -84,6 +101,19 @@ cargo, including deliberately broken code that has to be reported. A single edit
 followed by a single check cannot expose an artifact set that disagrees with
 itself, which is how a real bug survived a long run of green benchmarks.
 
+## Reading a result
+
+Every timing script prints the number of rustc invocations alongside the seconds,
+because the count is what explains the time. A cached build of rust-analyzer that
+takes 0.47 seconds compiles zero units, so the remaining time is cargo deciding
+that 239 units need nothing, and the way to make it faster is to reduce cargo's
+per-unit overhead rather than the compiler's.
+
+The same reasoning applies in reverse. During development the cache reached a
+state where nothing compiled and the build still took 3.27 seconds, which located
+the bug precisely: 153 of 235 units were being marked dirty by a dependency whose
+restoration cargo had not yet seen.
+
 ## Reproducing a specific finding
 
 `experiments/macro-expansion-cost.sh` compiles 16,000 lines of items twice, once
@@ -107,6 +137,34 @@ become 1 unit and 0.25 seconds. It is unsound, because skipping a dependent when
 the dependency's interface genuinely changed is exactly the case that metadata
 pinning cannot repair. It sits behind `__CARGO_INTERFACE_ITEMS` so the
 measurement can be reproduced, and is off by default.
+
+## The bugs worth knowing about
+
+Four defects shaped the final design, and each is a trap that any similar attempt
+would hit.
+
+**A cache key over a local crate has to be transitive.** Cargo's fingerprint for
+a local unit records which dependencies it had rather than what they contained,
+so changing a function signature in a leaf crate left every crate above it with
+an unchanged key. Caught by changing `to_camel_case` in rust-analyzer's `stdx`,
+wiping the target directory, and watching the build succeed with zero errors.
+
+**Hard-linking into a cache makes the cache mutable.** The entry and the build
+directory's file become one inode, so anything that rewrites that file in place
+rewrites the cache with it. Storing copies and restoring links, which is safe
+because rustc replaces its outputs by rename.
+
+**Restoration has to run bottom-up.** Cargo prepares a unit before it recurses
+into that unit's dependencies, so a unit's fingerprint is computed while its
+dependencies' outputs are still absent, and it memoises them as stale.
+
+**rustc stamps each dependency's crate hash into the metadata it emits.** A crate
+skipped by the cutoff keeps metadata naming a hash that no longer exists on disk,
+and nothing notices until a later edit forces one of those crates to compile.
+The repair keeps the previous metadata when a unit's interface is unchanged and
+its dependencies' hashes are unchanged; the second condition is required, because
+restoring one crate's old metadata while its dependency has a new hash moves the
+same problem one level up.
 
 ## Limitations
 
