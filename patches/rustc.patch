@@ -1,0 +1,780 @@
+diff --git a/compiler/rustc_interface/src/passes.rs b/compiler/rustc_interface/src/passes.rs
+index c154685f..fd2c53cf 100644
+--- a/compiler/rustc_interface/src/passes.rs
++++ b/compiler/rustc_interface/src/passes.rs
+@@ -1151,6 +1151,39 @@ fn run_required_analyses(tcx: TyCtxt<'_>) {
+     // This improves performance by allowing lock-free access to them.
+     tcx.untracked().definitions.freeze();
+ 
++    // Emit metadata as soon as it is computable, rather than at the end.
++    //
++    // A dependent crate waits only on our metadata, which is item signatures —
++    // not the contents of our function bodies. In a build where crates form a
++    // chain, each link holding its dependents until it has finished checking
++    // its own bodies is most of the critical path: type checking bodies and
++    // borrow checking together are about 70% of a cold check.
++    //
++    // This is as early as it can go. Encoding freezes `Definitions`, and
++    // `check_crate` is still creating them — it synthesizes a by-move body for
++    // every coroutine-closure — so emitting before it panics. What that costs
++    // is that body type checking stays on the critical path; what it still
++    // saves is borrow checking and the lint passes, about a third of a cold
++    // check. Errors found afterwards are reported as usual; a build system that
++    // started a dependent early must discard it, exactly as it already must
++    // when a pipelined rlib fails.
++    //
++    // Only for metadata-only builds. When we are going to codegen, the metadata
++    // is emitted later alongside the object code and nothing is waiting on it.
++    if tcx.sess.opts.unstable_opts.early_metadata
++        && !tcx.sess.opts.output_types.should_codegen()
++        && tcx.sess.opts.output_types.contains_key(&OutputType::Metadata)
++    {
++        sess.time("early_metadata", || {
++            // Metadata encoding runs `EvalAlways` queries, which may not run
++            // inside a dependency-tracking task; we are inside the `analysis`
++            // query here, unlike the usual call site after codegen begins.
++            tcx.dep_graph.with_ignore(|| {
++                rustc_metadata::fs::encode_and_write_metadata(tcx);
++            });
++        });
++    }
++
+     sess.time("MIR_borrow_checking", || {
+         tcx.par_hir_body_owners(|def_id| {
+             let not_typeck_child = !tcx.is_typeck_child(def_id.to_def_id());
+diff --git a/compiler/rustc_metadata/src/creader.rs b/compiler/rustc_metadata/src/creader.rs
+index 6543b570..ee6cdba5 100644
+--- a/compiler/rustc_metadata/src/creader.rs
++++ b/compiler/rustc_metadata/src/creader.rs
+@@ -11,7 +11,7 @@
+ use rustc_data_structures::fx::FxHashSet;
+ use rustc_data_structures::owned_slice::OwnedSlice;
+ use rustc_data_structures::svh::Svh;
+-use rustc_data_structures::sync::{self, FreezeReadGuard, FreezeWriteGuard};
++use rustc_data_structures::sync::{self, FreezeReadGuard, FreezeWriteGuard, Lock};
+ use rustc_data_structures::unord::UnordMap;
+ use rustc_expand::base::SyntaxExtension;
+ use rustc_hir as hir;
+@@ -78,6 +78,16 @@ pub struct CStore {
+     /// Unused externs of the crate
+     unused_externs: Vec<Symbol>,
+ 
++    /// Every upstream item this compilation actually consulted, recorded only
++    /// when `-Zinterface-hash` is in effect.
++    ///
++    /// A build system that knows which upstream items were read can decide that
++    /// a crate need not be re-checked when an upstream crate changed only items
++    /// this crate never looked at — the common case when a dependency gains an
++    /// unrelated `pub fn`. Without this, the only available signal is the
++    /// upstream crate's SVH, which changes on any edit whatsoever.
++    external_reads: Lock<FxHashSet<DefId>>,
++
+     used_extern_options: FxHashSet<Symbol>,
+     /// Whether there was a failure in resolving crate,
+     /// it's used to suppress some diagnostics that would otherwise too noisey.
+@@ -319,6 +329,38 @@ pub fn had_extern_crate_load_failure(&self) -> bool {
+         self.has_crate_resolve_with_fail
+     }
+ 
++    /// Notes that an upstream item was consulted. See [`CStore::external_reads`].
++    ///
++    /// This sits on the path of every cross-crate query, so callers must check
++    /// `-Zinterface-hash` is enabled before calling.
++    #[inline]
++    pub fn record_external_read(&self, def_id: DefId) {
++        self.external_reads.lock().insert(def_id);
++    }
++
++    /// The upstream items consulted so far, grouped by the crate defining them
++    /// and sorted within each crate.
++    ///
++    /// The sort is what makes this usable as a build-system input: the set is
++    /// accumulated in query order, which varies between runs, so an unsorted
++    /// result would differ run to run for identical input.
++    // The set is drained into a `Vec` that is immediately sorted, so the
++    // traversal order cannot affect the result.
++    #[allow(rustc::potential_query_instability)]
++    pub fn external_reads_by_crate(&self) -> Vec<(CrateNum, Vec<DefId>)> {
++        let mut reads: Vec<DefId> = self.external_reads.lock().iter().copied().collect();
++        reads.sort_unstable_by_key(|def_id| (def_id.krate, def_id.index));
++
++        let mut by_crate: Vec<(CrateNum, Vec<DefId>)> = Vec::new();
++        for def_id in reads {
++            match by_crate.last_mut() {
++                Some((krate, def_ids)) if *krate == def_id.krate => def_ids.push(def_id),
++                _ => by_crate.push((def_id.krate, vec![def_id])),
++            }
++        }
++        by_crate
++    }
++
+     pub fn report_unused_deps(&self, tcx: TyCtxt<'_>) {
+         let json_unused_externs = tcx.sess.opts.json_unused_externs;
+ 
+@@ -553,6 +595,7 @@ pub fn new(metadata_loader: Box<MetadataLoaderDyn>) -> CStore {
+             hash_to_cnum: UnordMap::default(),
+             resolved_externs: UnordMap::default(),
+             unused_externs: Vec::new(),
++            external_reads: Lock::new(FxHashSet::default()),
+             used_extern_options: Default::default(),
+             has_crate_resolve_with_fail: false,
+         }
+diff --git a/compiler/rustc_metadata/src/fs.rs b/compiler/rustc_metadata/src/fs.rs
+index 044ec534..1eed64f4 100644
+--- a/compiler/rustc_metadata/src/fs.rs
++++ b/compiler/rustc_metadata/src/fs.rs
+@@ -3,6 +3,7 @@
+ 
+ use rustc_data_structures::temp_dir::MaybeTempDir;
+ use rustc_fs_util::TempDirBuilder;
++use rustc_hir::def_id::LOCAL_CRATE;
+ use rustc_middle::ty::TyCtxt;
+ use rustc_session::Session;
+ use rustc_session::config::{CrateType, OutFileName, OutputType};
+@@ -17,6 +18,68 @@
+ // FIXME(eddyb) maybe include the crate name in this?
+ pub const METADATA_FILENAME: &str = "lib.rmeta";
+ 
++/// Magic and version for the `.items` sidecar. Bumping the version invalidates
++/// any record a build system kept, which is the intended effect of a format
++/// change: it must fall back to the whole-crate hash rather than misread.
++const ITEMS_MAGIC: &[u8; 8] = b"RSITEM01";
++/// Magic and version for the `.reads` sidecar.
++const READS_MAGIC: &[u8; 8] = b"RSREAD01";
++
++/// Writes the two sidecars that let a build system reason about *which* upstream
++/// items matter, rather than only whether an upstream crate changed at all.
++///
++/// `<path>.items` lists this crate's exported items and their individual hashes;
++/// `<path>.reads` lists the upstream items this compilation actually consulted,
++/// grouped by the defining crate's `StableCrateId` so a build system can match
++/// them against that crate's own `.items` file.
++///
++/// Both are fixed-width binary and sorted by `DefPathHash`, so a consumer can
++/// merge-join them without parsing or allocating. A text format was measured at
++/// roughly 0.4s to parse per check across a 35-crate workspace, which would cost
++/// more than the check it is meant to avoid.
++///
++/// Failing to write these is not fatal: they are an optimization hint, and a
++/// build system that cannot read them falls back to the whole-crate hash.
++fn write_interface_details(tcx: TyCtxt<'_>, path: &Path) {
++    let items = crate::interface_hash::per_item_hashes(tcx);
++    let mut buf = Vec::with_capacity(ITEMS_MAGIC.len() + 16 + items.len() * 24);
++    buf.extend_from_slice(ITEMS_MAGIC);
++    buf.extend_from_slice(&tcx.stable_crate_id(LOCAL_CRATE).as_u64().to_le_bytes());
++    // Crate-level facts a dependent can observe without reading any item of
++    // ours; a consumer must require this unchanged as well as the items it read.
++    buf.extend_from_slice(&crate::interface_hash::surface_hash(tcx).to_le_bytes());
++    buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
++
++    // `per_item_hashes` sorts by `DefPathHash`'s own ordering, which is not the
++    // same as the lexicographic order of its little-endian bytes. Re-sort on the
++    // bytes so a consumer can compare them without reconstructing the type.
++    let mut entries: Vec<([u8; 16], u64)> =
++        items.into_iter().map(|(hash, item)| (hash.0.to_le_bytes(), item)).collect();
++    entries.sort_unstable_by_key(|&(bytes, _)| bytes);
++    for (bytes, item_hash) in entries {
++        buf.extend_from_slice(&bytes);
++        buf.extend_from_slice(&item_hash.to_le_bytes());
++    }
++    let _ = fs::write(path.with_extension("items"), buf);
++
++    let cstore = crate::creader::CStore::from_tcx(tcx);
++    let by_crate = cstore.external_reads_by_crate();
++    let mut buf = Vec::with_capacity(READS_MAGIC.len() + 8 + by_crate.len() * 16);
++    buf.extend_from_slice(READS_MAGIC);
++    buf.extend_from_slice(&(by_crate.len() as u64).to_le_bytes());
++    for (cnum, def_ids) in by_crate {
++        let mut hashes: Vec<[u8; 16]> =
++            def_ids.into_iter().map(|def_id| tcx.def_path_hash(def_id).0.to_le_bytes()).collect();
++        hashes.sort_unstable();
++        buf.extend_from_slice(&tcx.stable_crate_id(cnum).as_u64().to_le_bytes());
++        buf.extend_from_slice(&(hashes.len() as u64).to_le_bytes());
++        for bytes in hashes {
++            buf.extend_from_slice(&bytes);
++        }
++    }
++    let _ = fs::write(path.with_extension("reads"), buf);
++}
++
+ /// We use a temp directory here to avoid races between concurrent rustc processes,
+ /// such as builds in the same directory using the same filename for metadata while
+ /// building an `.rlib` (stomping over one another), or writing an `.rmeta` into a
+@@ -34,6 +97,16 @@ pub fn emit_wrapper_file(sess: &Session, data: &[u8], tmpdir: &Path, name: &str)
+ }
+ 
+ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
++    // Emitted before metadata encoding so that it is produced even for the
++    // `--emit=metadata` (`cargo check`) path, which is its only intended user.
++    if let Some(path) = &tcx.sess.opts.unstable_opts.interface_hash {
++        let hash = crate::interface_hash::interface_hash(tcx);
++        if let Err(err) = std::fs::write(path, format!("{hash:016x}\n")) {
++            tcx.dcx().emit_fatal(FailedWriteError { filename: path.clone(), err });
++        }
++        write_interface_details(tcx, path);
++    }
++
+     let out_filename = filename_for_metadata(tcx.sess, tcx.output_filenames(()));
+     // To avoid races with another rustc process scanning the output directory,
+     // we need to write the file somewhere else and atomically move it to its
+@@ -94,7 +167,12 @@ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
+             }
+         };
+         if tcx.sess.opts.json_artifact_notifications {
+-            tcx.dcx().emit_artifact_notification(out_filename.as_path(), "metadata");
++            // Once only: `-Zearly-metadata` writes the same file twice, and a
++            // build system watching for this would otherwise see the unit
++            // complete twice.
++            if tcx.sess.claim_metadata_notification() {
++                tcx.dcx().emit_artifact_notification(out_filename.as_path(), "metadata");
++            }
+         }
+         (filename, Some(metadata_tmpdir))
+     } else {
+diff --git a/compiler/rustc_metadata/src/interface_hash.rs b/compiler/rustc_metadata/src/interface_hash.rs
+new file mode 100644
+index 00000000..fe28281f
+--- /dev/null
++++ b/compiler/rustc_metadata/src/interface_hash.rs
+@@ -0,0 +1,302 @@
++//! Computes a hash of a crate's *cross-crate type-level interface*.
++//!
++//! This is deliberately narrower than the SVH ([`TyCtxt::crate_hash`]), which
++//! hashes the entire HIR — every function body included — and therefore changes
++//! whenever any line of the crate changes. That makes the SVH useless as a
++//! change-propagation signal: a build system watching it must rebuild every
++//! dependent crate for a comment edit.
++//!
++//! What a *dependent* crate actually consumes when it is only being type-checked
++//! (`--emit=metadata`, i.e. `cargo check`) is much smaller: the names, kinds,
++//! visibilities, types, signatures, generics and predicates of the items this
++//! crate exports. Notably it does *not* include MIR bodies — those matter for
++//! codegen and cross-crate inlining, not for type checking a dependent.
++//!
++//! So this hash covers exactly that type-level surface. If it is unchanged
++//! between two compilations, no dependent crate's *check* result can differ,
++//! and a build system may skip re-checking them ("early cutoff").
++//!
++//! # Caveat
++//!
++//! Because MIR is excluded, this hash is only a valid cutoff signal for
++//! check-style builds. It must not be used to skip codegen of dependents.
++
++use rustc_data_structures::fingerprint::Fingerprint;
++use rustc_data_structures::stable_hash::{StableHash, StableHasher};
++use rustc_hir::def::DefKind;
++use rustc_hir::def_id::LocalDefId;
++use rustc_middle::ty::TyCtxt;
++use rustc_span::def_id::DefPathHash;
++
++/// Computes the interface hash for the local crate.
++///
++/// Items are hashed in `DefPathHash` order so the result does not depend on
++/// definition order within the crate.
++pub fn interface_hash(tcx: TyCtxt<'_>) -> u64 {
++    let items = per_item_hashes(tcx);
++
++    tcx.with_stable_hashing_context(|mut hcx| {
++        let mut hasher = StableHasher::new();
++        for (def_path_hash, item_hash) in &items {
++            def_path_hash.stable_hash(&mut hcx, &mut hasher);
++            item_hash.stable_hash(&mut hcx, &mut hasher);
++        }
++
++        // Upstream crates are part of our interface: if a dependency's interface
++        // changed, ours may have too (re-exports, trait impls, inherent types).
++        for &cnum in tcx.crates(()) {
++            tcx.stable_crate_id(cnum).stable_hash(&mut hcx, &mut hasher);
++        }
++
++        let fingerprint: Fingerprint = hasher.finish();
++        fingerprint.to_smaller_hash().as_u64()
++    })
++}
++
++/// Hashes each exported item's cross-crate surface separately.
++///
++/// The whole-crate hash above is a fold of these. Keeping them apart lets a
++/// build system ask the finer question — "did any item *this* crate reads
++/// change?" — rather than "did anything in that crate change?". Adding an
++/// unrelated `pub fn` to a dependency moves the whole-crate hash but leaves
++/// every existing item's hash alone.
++///
++/// The result is sorted by [`DefPathHash`], so it does not depend on definition
++/// order within the crate.
++///
++/// # What a consumer must pair this with
++///
++/// Per-item hashes alone are not a sufficient cutoff signal. They answer "did
++/// this item change", but a dependent can also be affected by facts that belong
++/// to the crate rather than to any one item — chiefly the set of trait impls,
++/// which drives method resolution and coherence everywhere. Those queries are
++/// keyed by `CrateNum`, not `DefId`, so they never appear in a read set.
++///
++/// [`surface_hash`] covers them. A consumer must require it unchanged *as well
++/// as* the items it read.
++pub fn per_item_hashes(tcx: TyCtxt<'_>) -> Vec<(DefPathHash, u64)> {
++    let effective_visibilities = tcx.effective_visibilities(());
++
++    // Only exported items can be observed by a dependent crate.
++    let mut items: Vec<(DefPathHash, LocalDefId)> = tcx
++        .hir_crate_items(())
++        .definitions()
++        .filter(|&def_id| effective_visibilities.is_exported(def_id))
++        .map(|def_id| (tcx.def_path_hash(def_id.to_def_id()), def_id))
++        .collect();
++    items.sort_unstable_by_key(|&(hash, _)| hash);
++
++    tcx.with_stable_hashing_context(|mut hcx| {
++        let mut per_item = Vec::with_capacity(items.len());
++
++        for (def_path_hash, def_id) in items {
++            // One hasher per item, so an item's hash depends only on that item.
++            let mut hasher = StableHasher::new();
++            def_path_hash.stable_hash(&mut hcx, &mut hasher);
++
++            let def_kind = tcx.def_kind(def_id);
++            def_kind.stable_hash(&mut hcx, &mut hasher);
++            tcx.visibility(def_id).stable_hash(&mut hcx, &mut hasher);
++
++            // Generic parameters and where-clauses are part of the signature of
++            // anything that can have them. These queries ICE on kinds that
++            // cannot (modules, imports, the crate root), so guard on `DefKind`
++            // rather than calling and inspecting the result.
++            if has_generics(def_kind) {
++                tcx.generics_of(def_id).stable_hash(&mut hcx, &mut hasher);
++                tcx.clauses_of(def_id.to_def_id()).stable_hash(&mut hcx, &mut hasher);
++            }
++
++            match def_kind {
++                // Things with a type: the type is the interface.
++                DefKind::Static { .. }
++                | DefKind::Const { .. }
++                | DefKind::AssocConst { .. }
++                | DefKind::Field
++                | DefKind::TyAlias
++                | DefKind::OpaqueTy => {
++                    tcx.type_of(def_id).stable_hash(&mut hcx, &mut hasher);
++                }
++
++                // An associated type *declaration* (`type Item;`) has no type
++                // to speak of — only a definition or a defaulted one does.
++                // Asking for `type_of` without a value ICEs.
++                DefKind::AssocTy => {
++                    if tcx.defaultness(def_id).has_value() {
++                        tcx.type_of(def_id).stable_hash(&mut hcx, &mut hasher);
++                    }
++                }
++
++                // Functions: the signature, never the body.
++                DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..) => {
++                    tcx.fn_sig(def_id).stable_hash(&mut hcx, &mut hasher);
++                }
++
++                // ADTs: the full shape (variants, fields, repr) is observable.
++                DefKind::Struct | DefKind::Enum | DefKind::Union => {
++                    tcx.adt_def(def_id).stable_hash(&mut hcx, &mut hasher);
++                    tcx.type_of(def_id).stable_hash(&mut hcx, &mut hasher);
++                }
++
++                // Traits: the set and order of associated items, plus the
++                // properties a dependent can rely on when implementing them.
++                DefKind::Trait => {
++                    for &assoc in tcx.associated_item_def_ids(def_id) {
++                        tcx.def_path_hash(assoc).stable_hash(&mut hcx, &mut hasher);
++                    }
++                }
++
++                // Impls: which trait is implemented for which type determines
++                // method resolution in dependents.
++                DefKind::Impl { of_trait } => {
++                    of_trait.stable_hash(&mut hcx, &mut hasher);
++                    // `impl_trait_ref` is only valid for trait impls; asking for
++                    // it on an inherent `impl Foo { .. }` panics.
++                    if of_trait {
++                        tcx.impl_trait_ref(def_id).stable_hash(&mut hcx, &mut hasher);
++                    }
++                    tcx.type_of(def_id).stable_hash(&mut hcx, &mut hasher);
++                    for &assoc in tcx.associated_item_def_ids(def_id) {
++                        tcx.def_path_hash(assoc).stable_hash(&mut hcx, &mut hasher);
++                    }
++                }
++
++                // Modules, use-declarations, generic params, closures, etc.
++                // contribute only their identity, already hashed above.
++                _ => {}
++            }
++
++            // Const-evaluatable bodies are part of the *type-level* interface,
++            // not just the runtime one: a dependent may write `[u8; dep::size()]`
++            // or `Foo<{ dep::LIMIT }>`, so changing the body of a `const fn`, or
++            // the value of a `const`, can change whether a dependent type-checks.
++            // Types and signatures alone do not capture that, so hash the HIR of
++            // these items. This is the one place we must look at bodies.
++            // Spans are deliberately excluded: moving an item to a different
++            // line cannot change whether a dependent type-checks, and hashing
++            // them would make this as churn-prone as the SVH.
++            if is_const_evaluatable(tcx, def_id, def_kind)
++                && let Some(info) = tcx.lower_to_hir(def_id).as_owner()
++            {
++                hcx.while_hashing_spans(false, |hcx| {
++                    info.stable_hash(hcx, &mut hasher);
++                });
++            }
++
++            let fingerprint: Fingerprint = hasher.finish();
++            per_item.push((def_path_hash, fingerprint.to_smaller_hash().as_u64()));
++        }
++
++        per_item
++    })
++}
++
++/// Hashes the crate-level facts a dependent can observe without ever consulting
++/// a specific item of ours.
++///
++/// A read set records which of our items a dependent looked at, but some queries
++/// it makes are keyed by `CrateNum` rather than `DefId` and so leave no trace
++/// there. The important one is the set of trait impls: adding `impl Trait for
++/// Foo` can change method resolution, coherence, or which impl is selected in a
++/// crate that never mentions the impl — indeed one that cannot name it at all.
++///
++/// So this deliberately covers the crate's *shape* rather than its contents:
++/// which impls exist and what they are for, which macros it exports, and which
++/// crates it pulls in. It must NOT include the set of exported items, or adding
++/// an unrelated `pub fn` would move it and defeat the entire point of hashing
++/// items separately.
++pub fn surface_hash(tcx: TyCtxt<'_>) -> u64 {
++    let mut impls: Vec<(DefPathHash, u64)> = Vec::new();
++
++    tcx.with_stable_hashing_context(|mut hcx| {
++        for def_id in tcx.hir_crate_items(()).definitions() {
++            let def_kind = tcx.def_kind(def_id);
++            let DefKind::Impl { of_trait } = def_kind else { continue };
++
++            // An impl is observable whether or not it is nameable, so unlike
++            // `per_item_hashes` this does not filter on visibility.
++            let mut hasher = StableHasher::new();
++            of_trait.stable_hash(&mut hcx, &mut hasher);
++            if of_trait {
++                tcx.impl_trait_ref(def_id).stable_hash(&mut hcx, &mut hasher);
++                tcx.impl_polarity(def_id).stable_hash(&mut hcx, &mut hasher);
++            }
++            tcx.type_of(def_id).stable_hash(&mut hcx, &mut hasher);
++            tcx.generics_of(def_id).stable_hash(&mut hcx, &mut hasher);
++            tcx.clauses_of(def_id.to_def_id()).stable_hash(&mut hcx, &mut hasher);
++            for &assoc in tcx.associated_item_def_ids(def_id) {
++                tcx.def_path_hash(assoc).stable_hash(&mut hcx, &mut hasher);
++            }
++
++            let fingerprint: Fingerprint = hasher.finish();
++            impls.push((
++                tcx.def_path_hash(def_id.to_def_id()),
++                fingerprint.to_smaller_hash().as_u64(),
++            ));
++        }
++
++        // Sorted so the result does not depend on definition order.
++        impls.sort_unstable_by_key(|&(hash, _)| hash);
++
++        let mut hasher = StableHasher::new();
++        for (def_path_hash, impl_hash) in &impls {
++            def_path_hash.stable_hash(&mut hcx, &mut hasher);
++            impl_hash.stable_hash(&mut hcx, &mut hasher);
++        }
++
++        // `macro_rules!` marked `#[macro_export]` are resolved by name at the
++        // crate root, so a dependent can invoke one without any item read.
++        let mut macros: Vec<DefPathHash> = tcx
++            .hir_crate_items(())
++            .definitions()
++            .filter(|&def_id| matches!(tcx.def_kind(def_id), DefKind::Macro(..)))
++            .map(|def_id| tcx.def_path_hash(def_id.to_def_id()))
++            .collect();
++        macros.sort_unstable();
++        for def_path_hash in macros {
++            def_path_hash.stable_hash(&mut hcx, &mut hasher);
++        }
++
++        // A dependency's impls are visible through us, so its identity belongs
++        // to our shape too.
++        for &cnum in tcx.crates(()) {
++            tcx.stable_crate_id(cnum).stable_hash(&mut hcx, &mut hasher);
++        }
++
++        let fingerprint: Fingerprint = hasher.finish();
++        fingerprint.to_smaller_hash().as_u64()
++    })
++}
++
++/// Whether this item's *body* can be observed by a dependent during type
++/// checking, via const evaluation in a type position.
++fn is_const_evaluatable(tcx: TyCtxt<'_>, def_id: LocalDefId, def_kind: DefKind) -> bool {
++    match def_kind {
++        DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::AnonConst => true,
++        DefKind::Fn | DefKind::AssocFn => tcx.is_const_fn(def_id.to_def_id()),
++        _ => false,
++    }
++}
++
++/// Whether `generics_of`/`clauses_of` are meaningful (and non-ICEing) for this
++/// kind. Anything not listed here contributes only its identity to the hash.
++fn has_generics(def_kind: DefKind) -> bool {
++    matches!(
++        def_kind,
++        DefKind::Struct
++            | DefKind::Enum
++            | DefKind::Union
++            | DefKind::Trait
++            | DefKind::TraitAlias
++            | DefKind::TyAlias
++            | DefKind::Fn
++            | DefKind::AssocFn
++            | DefKind::AssocTy
++            | DefKind::AssocConst { .. }
++            | DefKind::Const { .. }
++            | DefKind::Static { .. }
++            | DefKind::OpaqueTy
++            | DefKind::Ctor(..)
++            | DefKind::Impl { .. }
++    )
++}
+diff --git a/compiler/rustc_metadata/src/lib.rs b/compiler/rustc_metadata/src/lib.rs
+index 306e344c..167e9d23 100644
+--- a/compiler/rustc_metadata/src/lib.rs
++++ b/compiler/rustc_metadata/src/lib.rs
+@@ -16,6 +16,7 @@
+ mod dependency_format;
+ mod eii;
+ mod foreign_modules;
++pub mod interface_hash;
+ mod host_dylib;
+ mod native_libs;
+ mod rmeta;
+diff --git a/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs b/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
+index 8fe1d656..8f52b91d 100644
+--- a/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
++++ b/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
+@@ -156,6 +156,15 @@ fn $name<'tcx>(
+             }
+ 
+             let cstore = CStore::from_tcx($tcx);
++
++            // Record which upstream item this was, so a build system can tell a
++            // change to an item we read from a change to one we never touched.
++            // The `crate_hash` edge above is the only other cross-crate signal,
++            // and it cannot make that distinction.
++            if $tcx.sess.opts.unstable_opts.interface_hash.is_some() {
++                cstore.record_external_read($def_id);
++            }
++
+             let $cdata = cstore.get_crate_data($def_id.krate);
+ 
+             $compute
+diff --git a/compiler/rustc_middle/src/dep_graph/serialized.rs b/compiler/rustc_middle/src/dep_graph/serialized.rs
+index 1c476fc9..97a5db7c 100644
+--- a/compiler/rustc_middle/src/dep_graph/serialized.rs
++++ b/compiler/rustc_middle/src/dep_graph/serialized.rs
+@@ -615,6 +615,11 @@ struct LocalEncoderState {
+     node_count: usize,
+     edge_count: usize,
+ 
++    /// How many of `node_count` were promoted verbatim from the previous graph
++    /// rather than produced by a query that actually ran this session.
++    promoted_node_count: usize,
++    promoted_edge_count: usize,
++
+     /// Stores the number of times we've encoded each dep kind.
+     kind_stats: Vec<u32>,
+ }
+@@ -623,6 +628,8 @@ struct LocalEncoderResult {
+     node_max: u32,
+     node_count: usize,
+     edge_count: usize,
++    promoted_node_count: usize,
++    promoted_edge_count: usize,
+ 
+     /// Stores the number of times we've encoded each dep kind.
+     kind_stats: Vec<u32>,
+@@ -653,6 +660,8 @@ fn new(
+                     remaining_node_index: 0,
+                     edge_count: 0,
+                     node_count: 0,
++                    promoted_node_count: 0,
++                    promoted_edge_count: 0,
+                     encoder: MemEncoder::new(),
+                     kind_stats: iter::repeat_n(0, DepKind::NUM_VARIANTS).collect(),
+                 })
+@@ -766,6 +775,8 @@ fn encode_promoted_node(
+             value_fingerprint: self.previous.value_fingerprint_for_index(prev_index),
+             edges,
+         };
++        local.promoted_node_count += 1;
++        local.promoted_edge_count += edges.len();
+         self.encode_node(index, &node, retained_graph, local);
+     }
+ 
+@@ -787,6 +798,8 @@ fn finish(&self, profiler: &SelfProfilerRef, current: &CurrentDepGraph) -> FileE
+                 node_max: local.next_node_index,
+                 node_count: local.node_count,
+                 edge_count: local.edge_count,
++                promoted_node_count: local.promoted_node_count,
++                promoted_edge_count: local.promoted_edge_count,
+             }
+         });
+ 
+@@ -797,11 +810,15 @@ fn finish(&self, profiler: &SelfProfilerRef, current: &CurrentDepGraph) -> FileE
+         let mut node_max = 0;
+         let mut node_count = 0;
+         let mut edge_count = 0;
++        let mut promoted_node_count = 0;
++        let mut promoted_edge_count = 0;
+ 
+         for result in results {
+             node_max = max(node_max, result.node_max);
+             node_count += result.node_count;
+             edge_count += result.edge_count;
++            promoted_node_count += result.promoted_node_count;
++            promoted_edge_count += result.promoted_edge_count;
+             for (i, stat) in result.kind_stats.iter().enumerate() {
+                 kind_stats[i] += stat;
+             }
+@@ -828,7 +845,13 @@ fn finish(&self, profiler: &SelfProfilerRef, current: &CurrentDepGraph) -> FileE
+             profiler.artifact_size("dep_graph", "dep-graph.bin", position as u64);
+         }
+ 
+-        self.print_incremental_info(current, node_count, edge_count);
++        self.print_incremental_info(
++            current,
++            node_count,
++            edge_count,
++            promoted_node_count,
++            promoted_edge_count,
++        );
+ 
+         result
+     }
+@@ -838,6 +861,8 @@ fn print_incremental_info(
+         current: &CurrentDepGraph,
+         total_node_count: usize,
+         total_edge_count: usize,
++        promoted_node_count: usize,
++        promoted_edge_count: usize,
+     ) {
+         if let Some(record_stats) = &self.stats {
+             let record_stats = record_stats.lock();
+@@ -856,6 +881,20 @@ fn print_incremental_info(
+             eprintln!("[incremental]");
+             eprintln!("[incremental] Total Node Count: {}", total_node_count);
+             eprintln!("[incremental] Total Edge Count: {}", total_edge_count);
++            // Promoted nodes are re-encoded verbatim from the previous graph; only
++            // their edge indices are renumbered. The share of the file they occupy
++            // bounds what a delta/append-based encoding could avoid rewriting.
++            let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { n as f64 * 100.0 / d as f64 };
++            eprintln!(
++                "[incremental] Promoted Node Count: {} ({:.1}%)",
++                promoted_node_count,
++                pct(promoted_node_count, total_node_count)
++            );
++            eprintln!(
++                "[incremental] Promoted Edge Count: {} ({:.1}%)",
++                promoted_edge_count,
++                pct(promoted_edge_count, total_edge_count)
++            );
+ 
+             if cfg!(debug_assertions) {
+                 let total_read_count = current.total_read_count.load(Ordering::Relaxed);
+diff --git a/compiler/rustc_middle/src/ty/context.rs b/compiler/rustc_middle/src/ty/context.rs
+index 75aa5aaa..ef012394 100644
+--- a/compiler/rustc_middle/src/ty/context.rs
++++ b/compiler/rustc_middle/src/ty/context.rs
+@@ -1342,7 +1342,12 @@ pub fn create_crate_num(
+ 
+     pub fn iter_local_def_id(self) -> impl Iterator<Item = LocalDefId> {
+         // Depend on the `analysis` query to ensure compilation if finished.
+-        self.ensure_ok().analysis(());
++        // Skipped under `-Zearly-metadata`, which emits metadata from *within*
++        // `analysis`, after definitions have already been frozen: the guard
++        // would be a query cycle rather than an assertion there.
++        if !self.sess.opts.unstable_opts.early_metadata {
++            self.ensure_ok().analysis(());
++        }
+ 
+         let definitions = &self.untracked.definitions;
+         gen {
+@@ -1363,7 +1368,10 @@ pub fn iter_local_def_id(self) -> impl Iterator<Item = LocalDefId> {
+ 
+     pub fn definitions(self) -> &'tcx rustc_hir::definitions::Definitions {
+         // Depend on the `analysis` query to ensure compilation if finished.
+-        self.ensure_ok().analysis(());
++        // See `iter_local_def_id` for why `-Zearly-metadata` skips this.
++        if !self.sess.opts.unstable_opts.early_metadata {
++            self.ensure_ok().analysis(());
++        }
+ 
+         // Freeze definitions once we start iterating on them, to prevent adding new ones
+         // while iterating. If some query needs to add definitions, it should be `ensure`d above.
+diff --git a/compiler/rustc_session/src/options.rs b/compiler/rustc_session/src/options.rs
+index 3c3f1d69..a4dac0f3 100644
+--- a/compiler/rustc_session/src/options.rs
++++ b/compiler/rustc_session/src/options.rs
+@@ -2449,6 +2449,8 @@ pub(crate) fn parse_rust_version(slot: &mut Option<RustcVersion>, v: Option<&str
+     dump_dep_graph: bool = (false, parse_bool, [UNTRACKED],
+         "dump the dependency graph to $RUST_DEP_GRAPH (default: /tmp/dep_graph.gv) \
+         (default: no)"),
++    early_metadata: bool = (false, parse_bool, [UNTRACKED],
++        "emit metadata as soon as it is computable rather than after all checking, so dependent crates need not wait for body checking (default: no)"),
+     dump_mir: Option<String> = (None, parse_opt_string, [UNTRACKED],
+         "dump MIR state to file.
+         `val` is used to select which passes and functions to dump. For example:
+@@ -2557,6 +2559,11 @@ pub(crate) fn parse_rust_version(slot: &mut Option<RustcVersion>, v: Option<&str
+         "add `cs` prefix to `call` and `jmp` to indirect thunks (default: no)"),
+     inline_llvm: bool = (true, parse_bool, [TRACKED],
+         "enable LLVM inlining (default: yes)"),
++    interface_hash: Option<PathBuf> = (None, parse_opt_pathbuf, [UNTRACKED],
++        "write a hash of the crate's cross-crate type-level interface to this file. \
++        Unchanged output means no dependent crate's type-check result can differ, \
++        which lets a build system skip re-checking them. Excludes MIR, so it is \
++        only valid for check-style builds, not codegen (default: no)"),
+     inline_mir: Option<bool> = (None, parse_opt_bool, [TRACKED],
+         "enable MIR inlining (default: no)"),
+     inline_mir_forwarder_threshold: Option<usize> = (None, parse_opt_number, [TRACKED],
+diff --git a/compiler/rustc_session/src/session.rs b/compiler/rustc_session/src/session.rs
+index 7db30b38..ae523079 100644
+--- a/compiler/rustc_session/src/session.rs
++++ b/compiler/rustc_session/src/session.rs
+@@ -342,6 +342,13 @@ pub struct Session {
+ 
+     /// Used by `-Z self-profile`.
+     pub prof: SelfProfilerRef,
++    /// Whether the "metadata is ready" notification has already been emitted.
++    ///
++    /// Under `-Zearly-metadata` the metadata is written twice — once before body
++    /// checking so dependents can start, once on the normal path. The file is
++    /// identical both times, but a build system watching the notification would
++    /// see the same unit complete twice and double-count it.
++    metadata_notified: std::sync::atomic::AtomicBool,
+ 
+     /// Used to emit section timings events (enabled by `--json=timings`).
+     pub timings: TimingSectionHandler,
+@@ -453,6 +460,12 @@ pub struct LintGroup {
+ }
+ 
+ impl Session {
++    /// Returns whether this is the first request to notify that metadata is
++    /// ready; later requests answer `false` so the notification is emitted once.
++    pub fn claim_metadata_notification(&self) -> bool {
++        !self.metadata_notified.swap(true, std::sync::atomic::Ordering::Relaxed)
++    }
++
+     pub fn miri_unleashed_feature(&self, span: Span, feature_gate: Option<Symbol>) {
+         self.miri_unleashed_features.lock().push((span, feature_gate));
+     }
+@@ -1370,6 +1383,7 @@ pub fn build_session(
+         proc_macro_quoted_spans: Default::default(),
+         io,
+         prof,
++        metadata_notified: std::sync::atomic::AtomicBool::new(false),
+         timings,
+         code_stats: Default::default(),
+         lint_store: None,

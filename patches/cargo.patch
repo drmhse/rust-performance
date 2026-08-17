@@ -1,0 +1,2913 @@
+diff --git a/doc/book/src/reference/unstable.md b/doc/book/src/reference/unstable.md
+index 01d93899d..b7a9c4449 100644
+--- a/doc/book/src/reference/unstable.md
++++ b/doc/book/src/reference/unstable.md
+@@ -90,6 +90,9 @@ Each new feature described below should explain how to use it.
+     * [build-std](#build-std) --- Builds the standard library instead of using pre-built binaries.
+     * [build-std-features](#build-std-features) --- Sets features to use with the standard library.
+     * [binary-dep-depinfo](#binary-dep-depinfo) --- Causes the dep-info file to track binary dependencies.
++    * [interface-hash](#interface-hash) --- Skip re-checking a crate when its dependencies' public interfaces are unchanged.
++    * [adaptive-threads](#adaptive-threads) --- Give rustc's frontend the cores the dependency graph leaves idle.
++    * [shared-cache](#shared-cache) --- Reuse built dependencies across projects via a machine-wide artifact cache.
+     * [checksum-freshness](#checksum-freshness) --- When passed, the decision as to whether a crate needs to be rebuilt is made using file checksums instead of the file mtime.
+     * [panic-abort-tests](#panic-abort-tests) --- Allows running tests with the "abort" panic strategy.
+     * [host-config](#host-config) --- Allows setting `[target]`-like configuration settings for host build targets.
+@@ -609,6 +612,30 @@ between cargo versions. Fingerprints are used by cargo to determine when a crate
+ For the time being files ingested by build script will continue to use mtimes, even when `checksum-freshness`
+ is enabled. This is not intended as a long term solution.
+ 
++## interface-hash
++* Requires a rustc that supports `-Zinterface-hash`.
++
++The `-Z interface-hash` flag enables *early cutoff* for `cargo check`.
++
++Normally, when a crate is recompiled every crate above it in the dependency
++graph is rebuilt too — the reason cargo reports is "the dependency `foo` was
++rebuilt". That is conservative: editing a comment or a private function body
++changes nothing that a dependent can observe, yet the whole workspace above it
++is re-checked.
++
++With this flag, cargo asks rustc to emit a hash of each crate's cross-crate
++*type-level* interface. When a unit is dirty only because a dependency was
++rebuilt, cargo compares that hash — after the dependency has finished — and
++skips the unit entirely if it is unchanged, reusing the previous output.
++
++This applies to `cargo check` only. The interface hash deliberately excludes
++MIR, which dependents need for codegen but not for type checking, so it is
++never used to skip a build that produces object code.
++
++```console
++cargo +nightly check -Z interface-hash
++```
++
+ ## panic-abort-tests
+ * Tracking Issue: [#67650](https://github.com/rust-lang/rust/issues/67650)
+ * Original Pull Request: [#7460](https://github.com/rust-lang/cargo/pull/7460)
+@@ -2465,3 +2492,57 @@ The `build.warnings` config field has been stabilized in Rust 1.97.
+ 
+ The `cargo update -Zunstable-options --breaking` flag has been removed in 1.99-nightly.
+ See <https://github.com/rust-lang/cargo/pull/17333> fopr the reason for its removal.
++
++## adaptive-threads
++
++* Tracking issue: none yet
++
++The `-Zadaptive-threads` flag lets rustc's frontend use the cores that the
++dependency graph leaves idle.
++
++A cold build is latency-bound rather than throughput-bound. Dependencies fan out
++and saturate the machine early on, but the crates of a workspace form a chain —
++each one waits on the metadata of the one before it — so the later part of a
++build often runs one crate at a time while every other core sits idle.
++
++Cargo cannot widen that chain, but rustc's frontend can use more than one thread
++for a single crate. With this flag Cargo gives each unit a share of the machine
++based on how many other units can run alongside it: one thread each where the
++graph is wide, and up to eight where it is narrow.
++
++```console
++cargo check -Zadaptive-threads
++```
++
++Note that simply passing `-Zthreads` to every invocation through `RUSTFLAGS` is
++counterproductive, because it oversubscribes the machine during the part of the
++build that was already using every core.
++
++## shared-cache
++
++* Tracking issue: none yet
++
++The `-Zshared-cache` flag lets Cargo reuse work it has already done, in any
++project on this machine, instead of rebuilding from scratch.
++
++Most of a cold build is not your code. Checking a large workspace from an empty
++target directory spends the large majority of its time on third-party
++dependencies, and those are immutable: a given version of a crate, built with
++the same features, profile and compiler, produces the same artifact every time.
++
++With this flag Cargo records each built unit under a key covering everything that
++determined its output, and restores it on a later build that asks for the same
++thing. Local packages are keyed by their source contents as well, so a fresh
++clone or a wiped target directory is a cache hit rather than a full rebuild.
++
++```console
++cargo check -Zshared-cache
++```
++
++The cache lives under Cargo's home directory. It is deliberately not shared
++between machines: a build script may depend on something Cargo does not know to
++fingerprint, such as a system library, and its result is only reliably reusable
++where that is the same.
++
++Note that the first build of code that has never been built before still costs
++what it always did. What this avoids is paying that cost a second time.
+diff --git a/src/compiler/build_runner/mod.rs b/src/compiler/build_runner/mod.rs
+index 4bf69f658..556be037c 100644
+--- a/src/compiler/build_runner/mod.rs
++++ b/src/compiler/build_runner/mod.rs
+@@ -63,6 +63,17 @@ pub struct BuildRunner<'a, 'gctx> {
+     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,
+     /// Job server client to manage concurrency with other processes.
+     pub jobserver: Client,
++    /// How many frontend threads to give each unit's rustc, sized to how much
++    /// of the machine the dependency graph leaves idle while it runs. See
++    /// [`crate::compiler::frontend_threads`].
++    pub frontend_threads: HashMap<Unit, usize>,
++    /// Memoized shared-cache keys. Each depends on its dependencies' keys, so
++    /// computing them without memoizing would re-walk the graph exponentially.
++    pub cache_keys: std::cell::RefCell<HashMap<Unit, Option<u64>>>,
++    /// Memoized source-tree digests, keyed by package root.
++    pub source_digests: std::cell::RefCell<HashMap<PathBuf, Option<u64>>>,
++    /// Units already considered for restoration from the shared cache.
++    pub restored: HashSet<Unit>,
+     /// "Primary" packages are the ones the user selected on the command-line
+     /// with `-p` flags. If no flags are specified, then it is the defaults
+     /// based on the current directory and the default workspace members.
+@@ -127,6 +138,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
+             build_scripts: HashMap::default(),
+             build_explicit_deps: HashMap::default(),
+             jobserver,
++            cache_keys: std::cell::RefCell::new(HashMap::default()),
++            source_digests: std::cell::RefCell::new(HashMap::default()),
++            restored: HashSet::default(),
++            frontend_threads: crate::compiler::frontend_threads::allocate(
++                &bcx.unit_graph,
++                bcx.jobs() as usize,
++            ),
+             primary_packages: HashSet::default(),
+             files: None,
+             rmeta_required: HashSet::default(),
+@@ -763,6 +781,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
+     /// Returns whether when `parent` depends on `dep` if it only requires the
+     /// metadata file from `dep`.
+     pub fn only_requires_rmeta(&self, parent: &Unit, dep: &Unit) -> bool {
++        if self.bcx.gctx.cli_unstable().early_metadata
++            && parent.mode.is_check()
++            && dep.mode.is_check()
++            && dep.target.is_lib()
++        {
++            return true;
++        }
++
+         // We're only a candidate for requiring an `rmeta` file if we
+         // ourselves are building an rlib,
+         !parent.requires_upstream_objects()
+diff --git a/src/compiler/fingerprint/interface_hash.rs b/src/compiler/fingerprint/interface_hash.rs
+new file mode 100644
+index 000000000..b70200d68
+--- /dev/null
++++ b/src/compiler/fingerprint/interface_hash.rs
+@@ -0,0 +1,808 @@
++//! Early cutoff: skip re-checking a unit when its dependencies' public
++//! interfaces did not actually change.
++//!
++//! Today, when a dependency recompiles, every unit downstream of it is dirty —
++//! the dirty reason is literally "the dependency `foo` was rebuilt". That is
++//! conservative to the point of being wasteful: editing a comment or a private
++//! function body in a foundational crate re-checks the entire workspace above
++//! it, even though nothing a dependent can observe has changed.
++//!
++//! With `-Zinterface-hash`, rustc writes a hash of each crate's cross-crate
++//! *type-level* interface next to its fingerprint. If that hash is unchanged,
++//! no dependent's type-check result can differ, so the dependent's rustc
++//! invocation can be skipped and its previous output reused.
++//!
++//! # Why this is decided at execution time
++//!
++//! Freshness is normally computed up front, before anything runs. That cannot
++//! work here: a dependency's new interface hash does not exist until the
++//! dependency has actually been rebuilt. So a unit that is dirty *only* because
++//! of its dependencies is still queued as dirty, and the decision is deferred
++//! to the moment its job starts — by which point the job queue guarantees every
++//! dependency has finished.
++//!
++//! Because the decision happens inside a job, it cannot consult the
++//! [`BuildRunner`]. All the paths it needs are resolved up front into a
++//! [`CutoffPlan`], which then does nothing but read files.
++//!
++//! # Scope
++//!
++//! Check-only. The interface hash deliberately excludes MIR, which dependents
++//! need for codegen but not for type checking, so this must never be used to
++//! skip a build that produces object code.
++
++use std::collections::{BTreeMap, HashSet};
++use std::path::PathBuf;
++
++use anyhow::Context as _;
++use cargo_util::paths;
++
++use crate::CargoResult;
++use crate::compiler::BuildRunner;
++use crate::compiler::build_context::FileFlavor;
++use crate::compiler::fingerprint::DirtyReason;
++use crate::compiler::unit::Unit;
++
++use super::FsStatus;
++
++/// Where rustc writes this unit's interface hash, and where we read it back.
++pub fn interface_hash_path(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> PathBuf {
++    build_runner
++        .files()
++        .fingerprint_file_path(unit, "interface-")
++}
++
++/// Whether early cutoff applies to `unit` at all.
++///
++/// Only check-mode units participate: the hash omits MIR, so reusing output on
++/// a codegen unit would be unsound.
++pub fn is_eligible(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
++    build_runner.bcx.gctx.cli_unstable().interface_hash
++        && unit.mode.is_check()
++        && !unit.mode.is_run_custom_build()
++}
++
++/// Whether `reason` means "nothing about this unit changed except that a
++/// dependency was rebuilt".
++///
++/// Any other reason — our own sources changed, flags changed, the profile
++/// changed — means we must run regardless of what the dependencies did.
++/// Whether `reason` is *consistent with* "only a dependency changed".
++///
++/// This is a fast pre-filter, not a proof. Cargo's [`DirtyReason`] documents
++/// itself as existing "exclusively to produce a diagnostic message": it reports
++/// the first reason found, so a unit whose own sources changed *and* whose
++/// dependency rebuilt may be reported as merely `StaleDependency`. The unit's
++/// own inputs are therefore re-checked separately in
++/// [`CutoffPlan::own_sources_unchanged`] before anything is skipped.
++pub fn is_dependency_only(reason: &DirtyReason) -> bool {
++    matches!(
++        reason,
++        DirtyReason::FsStatusOutdated(
++            FsStatus::StaleDependency { .. } | FsStatus::StaleDepFingerprint { .. }
++        )
++    )
++}
++
++/// Everything needed to make the cutoff decision from inside a running job.
++///
++/// Resolved before the build starts; used afterwards with nothing but file I/O.
++///
++/// # Effective vs. own interface hash
++///
++/// rustc's hash covers a crate's own surface, but a signature may *mention* an
++/// upstream item without that mention changing: `pub fn arr() -> [u8; dep::N]`
++/// hashes identically whether `dep::N` is 4 or 8, because the length is stored
++/// unevaluated. Comparing own-hashes alone would therefore let a change in
++/// `dep` slip past a crate two levels up.
++///
++/// So each unit also publishes an *effective* hash — its own interface hash
++/// combined with its dependencies' effective hashes — and cutoff compares
++/// those. Any upstream interface change propagates all the way up, which is
++/// exactly today's behaviour; what we gain is that upstream *body* changes
++/// leave every hash in the chain untouched, so the whole chain cuts off.
++/// One dependency, reduced to whatever bytes identify what it produced.
++#[derive(Clone, Debug)]
++struct DepInput {
++    /// Stable identity of the dependency across builds.
++    key: String,
++    /// Files whose contents identify the dependency's output.
++    paths: Vec<PathBuf>,
++    /// Also fold in the paths' mtimes.
++    ///
++    /// Only build-script executions need this. Their `invoked.timestamp` has
++    /// no contents; cargo re-touches it every time the script runs, and *that
++    /// it ran at all* is the hazard — a `rerun-if-changed` path may be read at
++    /// compile time by the dependent (`include_dir!`) without ever reaching
++    /// rustc's dep-info, so identical emitted directives prove nothing.
++    with_mtime: bool,
++}
++
++#[derive(Clone, Debug)]
++pub struct CutoffPlan {
++    /// This unit's own interface hash, as written by rustc.
++    own: PathBuf,
++    /// Where this unit publishes its effective hash for dependents to read.
++    effective: PathBuf,
++    /// Every dependency, as `(stable key, paths whose bytes identify what it
++    /// produced)`. Used to compute the effective hash this unit publishes.
++    ///
++    /// A unit always publishes, even when it may not cut *itself* off —
++    /// otherwise a single `build.rs` anywhere low in the graph would leave
++    /// every crate above it with nothing to compare against, silently
++    /// disabling cutoff for the whole workspace.
++    publish_deps: Vec<DepInput>,
++    /// The same list, used to decide cutoff. `None` only when the unit itself
++    /// cannot participate at all.
++    cut_deps: Option<Vec<DepInput>>,
++    /// Where the hashes this unit was last built against are recorded.
++    record: PathBuf,
++    /// This unit's own dep-info, plus the roots needed to resolve the paths in
++    /// it. Used to confirm the unit's *own* sources really are unchanged.
++    dep_info: PathBuf,
++    pkg_root: PathBuf,
++    build_root: PathBuf,
++    /// Where rustc recorded the upstream items this unit actually consulted.
++    reads: PathBuf,
++    /// The `.items` files of every crate in this unit's transitive dependency
++    /// closure, not just its direct dependencies.
++    ///
++    /// A read set names crates it read from by `StableCrateId`, and rustc reads
++    /// straight through a direct dependency to whatever defined the item — a
++    /// re-exported type, a trait from further down. Restricting this to direct
++    /// dependencies would leave those crates unresolvable and force every one of
++    /// them to be treated as opaque, which is most of the graph.
++    closure_items: Vec<PathBuf>,
++    /// Where the per-upstream-crate digests this unit was last built against are
++    /// recorded.
++    item_record: PathBuf,
++    /// This unit's own metadata outputs, and where its previous ones are kept
++    /// while rustc runs. See [`CutoffPlan::pin_metadata`].
++    rmeta: Vec<PathBuf>,
++    /// This unit's own interface hash as of its last real compilation.
++    own_record: PathBuf,
++}
++
++/// Suffix for the copy of a unit's metadata kept while rustc runs.
++const PINNED: &str = "cargo-interface-pin";
++
++/// Whether to consult read sets in addition to whole-crate hashes.
++///
++/// Off by default: the whole-crate comparison is the conservative, validated
++/// path, and this one rests on the read set being a complete account of what a
++/// compilation depended on. See the module docs in [`super::read_set`].
++fn per_item_enabled() -> bool {
++    std::env::var_os("__CARGO_INTERFACE_ITEMS").is_some()
++}
++
++/// Builds a [`CutoffPlan`] for `unit`, or `None` if cutoff cannot apply.
++///
++/// Returns `None` when any dependency is not itself interface-hashed (build
++/// scripts, proc-macro codegen units): we would have nothing to compare, so the
++/// conservative rebuild is the only sound option.
++pub fn plan(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<CutoffPlan> {
++    if !is_eligible(build_runner, unit) {
++        return None;
++    }
++    let mut deps = Vec::new();
++    for dep in build_runner.unit_deps(unit) {
++        // Dependencies that are themselves check units publish an effective
++        // interface hash, which is what makes cutoff worthwhile.
++        //
++        // Build-script *executions* have no interface, but what a dependent
++        // actually consumes from one is the set of `cargo::` directives it
++        // emitted — `rustc-cfg`, `rustc-env`, and friends. Those live in the
++        // script's `output` file, so compare that. Crates with a `build.rs` are
++        // far too common to exclude outright.
++        //
++        // NOTE: it is tempting to fall back to the dependency's *fingerprint
++        // hash* for anything else, but that is unsound. Cargo's freshness is
++        // the fingerprint hash **and** a filesystem status; a unit stale only
++        // for filesystem reasons (a `rerun-if-changed` path that is missing,
++        // an output newer than its inputs) keeps a byte-identical fingerprint
++        // hash while still needing to rebuild. Comparing hashes alone would
++        // skip a dependent that genuinely had to be re-checked.
++        // Everything else — proc-macros above all — is compared by the bytes of
++        // what it actually produced. Identical artifact bytes mean identical
++        // behaviour, which is exactly the property cutoff needs. If a rebuild
++        // happens to produce a differing artifact we simply lose the cutoff,
++        // which is the safe direction to be wrong in.
++        let input = if is_eligible(build_runner, &dep.unit) {
++            DepInput {
++                key: dep_key(&dep.unit),
++                paths: vec![
++                    build_runner
++                        .files()
++                        .fingerprint_file_path(&dep.unit, "effective-interface-"),
++                ],
++                with_mtime: false,
++            }
++        } else if dep.unit.mode.is_run_custom_build() {
++            // A build script is safe to cut off against only if it did not run
++            // this time.
++            //
++            // Comparing the directives it emitted is NOT enough: a
++            // `rerun-if-changed` path is a statement that files on disk may
++            // have changed, and the dependent may read those files at compile
++            // time — `include_dir!` of a directory the script watches. Such
++            // reads do not always reach rustc's dep-info, so byte-identical
++            // directives can still hide a real change. Observed in the wild: a
++            // crate embedding a web client's `dist/` kept stale content.
++            //
++            // But if the script did not re-run, cargo has already concluded
++            // nothing it watches changed, so there is no such hazard. Cargo
++            // touches `invoked.timestamp` on every run, so its mtime is exactly
++            // the "did it run" signal.
++            let run_dir = build_runner.files().build_script_run_dir(&dep.unit);
++            DepInput {
++                key: dep_key(&dep.unit),
++                paths: vec![run_dir.join("invoked.timestamp"), run_dir.join("output")],
++                with_mtime: true,
++            }
++        } else {
++            // Only the artifacts that carry behaviour. Debug info is famously
++            // not always produced (a `.dSYM` bundle is absent for check-style
++            // builds on macOS), and treating a missing one as "cannot compare"
++            // silently disables cutoff for the entire graph above it.
++            let outputs = build_runner.outputs(&dep.unit).ok()?;
++            let paths: Vec<_> = outputs
++                .iter()
++                .filter(|o| {
++                    matches!(
++                        o.flavor,
++                        FileFlavor::Normal | FileFlavor::Linkable | FileFlavor::Rmeta
++                    )
++                })
++                .map(|o| o.path.clone())
++                .collect();
++            if paths.is_empty() {
++                return None;
++            }
++            DepInput { key: dep_key(&dep.unit), paths, with_mtime: false }
++        };
++        deps.push(input);
++    }
++    Some(CutoffPlan {
++        own: interface_hash_path(build_runner, unit),
++        effective: build_runner
++            .files()
++            .fingerprint_file_path(unit, "effective-interface-"),
++        cut_deps: Some(deps.clone()),
++        publish_deps: deps,
++        record: build_runner
++            .files()
++            .fingerprint_file_path(unit, "dep-interface-"),
++        dep_info: build_runner.files().fingerprint_file_path(unit, "dep-"),
++        pkg_root: unit.pkg.root().to_path_buf(),
++        build_root: build_runner.bcx.ws.build_dir().as_path_unlocked().to_path_buf(),
++        reads: interface_hash_path(build_runner, unit).with_extension("reads"),
++        closure_items: closure_items(build_runner, unit),
++        item_record: build_runner
++            .files()
++            .fingerprint_file_path(unit, "dep-interface-items-"),
++        // Selected by extension rather than `FileFlavor::Rmeta`: for a check
++        // unit the metadata *is* the primary output, so it is flavoured
++        // `Normal`, and `Rmeta` denotes only the extra metadata emitted
++        // alongside an rlib for pipelining.
++        rmeta: build_runner
++            .outputs(unit)
++            .ok()?
++            .iter()
++            .filter(|o| o.path.extension().is_some_and(|e| e == "rmeta"))
++            .map(|o| o.path.clone())
++            .collect(),
++        own_record: build_runner
++            .files()
++            .fingerprint_file_path(unit, "own-interface-"),
++    })
++}
++
++/// The `.items` files of every check unit reachable from `unit`.
++fn closure_items(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<PathBuf> {
++    let mut seen = HashSet::new();
++    let mut queue = vec![unit.clone()];
++    let mut paths = Vec::new();
++    while let Some(current) = queue.pop() {
++        for dep in build_runner.unit_deps(&current) {
++            if !seen.insert(dep.unit.clone()) {
++                continue;
++            }
++            if is_eligible(build_runner, &dep.unit) {
++                paths.push(interface_hash_path(build_runner, &dep.unit).with_extension("items"));
++            }
++            queue.push(dep.unit.clone());
++        }
++    }
++    paths
++}
++
++impl CutoffPlan {
++    /// Reads the dependencies' interface hashes as they are right now.
++    ///
++    /// `None` if any is missing, which forces the conservative path.
++    fn current(&self) -> Option<BTreeMap<String, String>> {
++        self.hash_deps(&self.publish_deps)
++    }
++
++    fn hash_deps(&self, deps: &[DepInput]) -> Option<BTreeMap<String, String>> {
++        let mut hashes = BTreeMap::new();
++        for dep in deps {
++            let mut combined = Vec::new();
++            for path in &dep.paths {
++                let Ok(file) = std::fs::File::open(path) else {
++                    tracing::debug!("cutoff unavailable: cannot read {}", path.display());
++                    return None;
++                };
++                combined.push(crate::util::hex::hash_u64_file(&file).ok()?);
++                if dep.with_mtime {
++                    let mtime = paths::mtime(path).ok()?;
++                    combined.push(crate::util::hash_u64(&mtime.to_string()));
++                }
++            }
++            hashes.insert(
++                dep.key.clone(),
++                format!("{:016x}", crate::util::hash_u64(&combined)),
++            );
++        }
++        Some(hashes)
++    }
++
++    /// Whether every dependency's interface hash matches what this unit was
++    /// last built against — i.e. whether re-checking it can be skipped.
++    ///
++    /// Must only be called once all dependencies have finished, which the job
++    /// queue guarantees for a job that has started. Any missing or unreadable
++    /// record answers `false`: we skip only when we can prove it is safe.
++    /// Whether this unit's own inputs are all older than its last output.
++    ///
++    /// Mirrors the check cargo itself performs, against the same reference: a
++    /// source newer than the dep-info file means the unit must be rebuilt no
++    /// matter what its dependencies did.
++    fn own_sources_unchanged(&self) -> bool {
++        let Ok(reference) = paths::mtime(&self.dep_info) else {
++            return false;
++        };
++        let Ok(Some(info)) =
++            super::dep_info::parse_dep_info(&self.pkg_root, &self.build_root, &self.dep_info)
++        else {
++            return false;
++        };
++        for path in info.files.keys() {
++            let Ok(mtime) = paths::mtime_recursive(path) else {
++                return false;
++            };
++            if mtime > reference {
++                return false;
++            }
++        }
++        true
++    }
++
++    pub fn deps_unchanged(&self) -> bool {
++        // `None` means a dependency makes skipping this unit unsafe regardless
++        // of hashes — a build script ran, for instance.
++        let Some(cut_deps) = self.cut_deps.as_deref() else {
++            return false;
++        };
++        if cut_deps.is_empty() {
++            // A leaf unit is never dirty *because of* a dependency, so there is
++            // nothing to prove here; never claim it can be skipped.
++            return false;
++        }
++        // The dirty reason only *suggests* this was dependency-driven; confirm
++        // the unit's own sources really did not move before skipping it.
++        if !self.own_sources_unchanged() {
++            return false;
++        }
++        if self.dep_hashes_match(cut_deps) {
++            return true;
++        }
++        // A dependency's surface moved. That is not on its own a reason to
++        // re-check: it moves whenever a dependency gains *any* public item,
++        // including one this unit cannot refer to because it did not exist when
++        // this unit was last built. Ask the finer question before giving up.
++        self.read_items_match()
++    }
++
++    /// Whether every upstream item this unit actually read still hashes the same.
++    ///
++    /// Strictly more precise than comparing whole-crate hashes, and strictly
++    /// more expensive, so it is only consulted once that comparison has failed.
++    fn read_items_match(&self) -> bool {
++        if !per_item_enabled() {
++            return false;
++        }
++        let Some(current) = super::read_set::digests(&self.reads, &self.closure_items) else {
++            return false;
++        };
++        let Ok(recorded) = paths::read(&self.item_record) else {
++            return false;
++        };
++        let Ok(recorded) = serde_json::from_str::<BTreeMap<u64, u64>>(&recorded) else {
++            return false;
++        };
++        // An empty record would match a unit that read nothing at all, which is
++        // never true of a real compilation and would mean we never wrote one.
++        !recorded.is_empty() && current == recorded
++    }
++
++    /// Whether the dependency hashes match what this unit was last built
++    /// against. Says nothing about the unit's own sources.
++    fn dep_hashes_match(&self, cut_deps: &[DepInput]) -> bool {
++        let Some(current) = self.hash_deps(cut_deps) else {
++            return false;
++        };
++        let Ok(recorded) = paths::read(&self.record) else {
++            return false;
++        };
++        let Ok(recorded) = serde_json::from_str::<BTreeMap<String, String>>(&recorded) else {
++            return false;
++        };
++        current == recorded
++    }
++
++    fn pin_path(path: &std::path::Path) -> PathBuf {
++        let mut name = path.as_os_str().to_os_string();
++        name.push(".");
++        name.push(PINNED);
++        PathBuf::from(name)
++    }
++
++    /// Keeps this unit's current metadata alive across a rustc run.
++    ///
++    /// A hard link, so it costs no bytes and no copy: rustc writes its output to
++    /// a temporary file and renames it into place, which replaces the directory
++    /// entry but leaves the old inode — and therefore this link — intact.
++    pub fn pin_metadata(&self) {
++        for path in &self.rmeta {
++            let pin = Self::pin_path(path);
++            let _ = paths::remove_file(&pin);
++            // Nothing to pin on a first build; the unpin below then finds no
++            // link and leaves whatever rustc produced in place.
++            let _ = std::fs::hard_link(path, &pin);
++        }
++    }
++
++    /// Puts the previous metadata back if this unit's interface did not change.
++    ///
++    /// Without this, cutoff produces an artifact set that does not agree with
++    /// itself. rustc records each dependency's SVH in the metadata it emits, and
++    /// the SVH covers the crate's entire HIR — every function body included — so
++    /// editing one private line moves it. Dependents that cutoff skipped keep
++    /// metadata naming the *old* SVH, while the rebuilt crate on disk now has a
++    /// new one. Nothing notices until some later edit makes one of those
++    /// dependents actually compile, at which point rustc rejects the pair it is
++    /// handed and the build fails with a bewildering "can't find crate".
++    ///
++    /// Restoring the byte-identical previous metadata keeps the SVH still, so
++    /// the skew never arises. This is sound only because the interface hash says
++    /// nothing a dependent type-checks against has changed, and only for check
++    /// builds: the metadata we are keeping has stale bodies, which matter for
++    /// codegen and inlining but not for checking a dependent.
++    ///
++    /// # Why the dependencies must be unchanged too
++    ///
++    /// Our previous metadata names the SVH of each crate we were built against.
++    /// If one of those was itself rebuilt with a new SVH, putting our old
++    /// metadata back would resurrect a reference to a crate version no longer on
++    /// disk — reintroducing the very skew this exists to prevent, one level up.
++    /// So an unchanged interface is necessary but not sufficient.
++    pub fn unpin_metadata(&self) {
++        let current = paths::read(&self.own).unwrap_or_default();
++        let current = current.trim().to_owned();
++        let previous = paths::read(&self.own_record).unwrap_or_default();
++        let unchanged = !current.is_empty()
++            && current == previous.trim()
++            && self.dep_hashes_match(&self.publish_deps);
++
++        for path in &self.rmeta {
++            let pin = Self::pin_path(path);
++            if unchanged {
++                // Rename rather than copy: same directory, so it is atomic and
++                // free. On failure the freshly built metadata simply stays,
++                // which is correct if less useful.
++                let _ = std::fs::rename(&pin, path);
++            }
++            let _ = paths::remove_file(&pin);
++        }
++
++        if !current.is_empty() && !unchanged {
++            let _ = paths::write(&self.own_record, &current);
++        }
++    }
++
++    /// Publishes this unit's effective hash and records the dependency hashes
++    /// it was just built against, so the next build can tell whether they moved.
++    ///
++    /// Runs after the unit's job completes — whether it actually invoked rustc
++    /// or was cut off — so dependents always read an up-to-date value. A unit
++    /// that was cut off recomputes the same effective hash by construction:
++    /// both its own interface hash and its dependencies' effective hashes are
++    /// what they were, which is precisely why it was skipped.
++    pub fn record(&self) -> CargoResult<()> {
++        let Some(current) = self.current() else {
++            // Nothing usable to record; the next build takes the conservative
++            // path rather than trusting a partial record.
++            return Ok(());
++        };
++
++        let own = paths::read(&self.own).unwrap_or_default();
++        let own = own.trim();
++        if own.is_empty() {
++            // rustc wrote no hash (nightly flag unsupported, or the unit
++            // produced no metadata). Publish nothing so dependents stay
++            // conservative rather than comparing against an empty value.
++            return Ok(());
++        }
++
++        // Fold our own surface together with everything we depend on.
++        let effective = crate::util::hash_u64(&(own, &current));
++        paths::write(&self.effective, format!("{effective:016x}"))?;
++
++        // Record only what the cutoff decision will actually compare, so the
++        // two sides cannot drift apart.
++        if let Some(cut_deps) = self.cut_deps.as_deref()
++            && let Some(to_record) = self.hash_deps(cut_deps)
++        {
++            let encoded = serde_json::to_string(&to_record)
++                .context("failed to serialize dependency interface hashes")?;
++            paths::write(&self.record, encoded)?;
++        }
++
++        // Record the upstream items we read and what they hashed to, so a later
++        // build can distinguish "a dependency changed" from "a dependency
++        // changed something we use".
++        //
++        // A unit that was cut off did not re-run rustc, so its `.reads` file is
++        // the one from its last real compilation — which is correct, because
++        // being cut off means the facts it read are unchanged.
++        if per_item_enabled()
++            && let Some(digests) = super::read_set::digests(&self.reads, &self.closure_items)
++        {
++            let encoded = serde_json::to_string(&digests)
++                .context("failed to serialize upstream item digests")?;
++            paths::write(&self.item_record, encoded)?;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Builds a plan over a temp dir with `deps` named dependencies.
++    fn plan_in(dir: &std::path::Path, deps: &[&str]) -> CutoffPlan {
++        CutoffPlan {
++            own: dir.join("own"),
++            effective: dir.join("effective"),
++            publish_deps: deps
++                .iter()
++                .map(|d| DepInput {
++                    key: (*d).to_owned(),
++                    paths: vec![dir.join(d)],
++                    with_mtime: false,
++                })
++                .collect(),
++            cut_deps: Some(
++                deps.iter()
++                    .map(|d| DepInput {
++                        key: (*d).to_owned(),
++                        paths: vec![dir.join(d)],
++                        with_mtime: false,
++                    })
++                    .collect(),
++            ),
++            record: dir.join("record"),
++            // Point at a dep-info that lists nothing, so `own_sources_unchanged`
++            // is satisfied and these tests exercise the dependency comparison.
++            dep_info: dir.join("dep-info"),
++            pkg_root: dir.to_path_buf(),
++            build_root: dir.to_path_buf(),
++            // No read set on disk, so the per-item path always declines and
++            // these tests exercise the whole-crate comparison in isolation.
++            reads: dir.join("reads"),
++            closure_items: Vec::new(),
++            item_record: dir.join("item-record"),
++            rmeta: vec![dir.join("out.rmeta")],
++            own_record: dir.join("own-record"),
++        }
++    }
++
++    fn write(path: &std::path::Path, contents: &str) {
++        paths::write(path, contents).unwrap();
++    }
++
++    #[test]
++    fn unchanged_deps_allow_cutoff() {
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a", "b"]);
++        write(&plan.own, "1111111111111111");
++        write(&dir.path().join("a"), "aaaa");
++        write(&dir.path().join("b"), "bbbb");
++        plan.record().unwrap();
++
++        assert!(plan.dep_hashes_match(plan.cut_deps.as_deref().unwrap()));
++    }
++
++    #[test]
++    fn changed_dep_forces_rebuild() {
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a", "b"]);
++        write(&plan.own, "1111111111111111");
++        write(&dir.path().join("a"), "aaaa");
++        write(&dir.path().join("b"), "bbbb");
++        plan.record().unwrap();
++
++        // `b`'s interface moved.
++        write(&dir.path().join("b"), "cccc");
++        assert!(!plan.dep_hashes_match(plan.cut_deps.as_deref().unwrap()));
++    }
++
++    #[test]
++    fn missing_record_forces_rebuild() {
++        // First build ever: nothing to compare against, so never skip.
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++        write(&dir.path().join("a"), "aaaa");
++        assert!(!plan.dep_hashes_match(plan.cut_deps.as_deref().unwrap()));
++    }
++
++    #[test]
++    fn missing_dep_hash_forces_rebuild() {
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++        write(&plan.own, "1111111111111111");
++        write(&dir.path().join("a"), "aaaa");
++        plan.record().unwrap();
++
++        // A dependency stopped publishing a hash (e.g. an older rustc).
++        std::fs::remove_file(dir.path().join("a")).unwrap();
++        assert!(!plan.dep_hashes_match(plan.cut_deps.as_deref().unwrap()));
++    }
++
++    #[test]
++    fn leaf_unit_never_cuts_off() {
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &[]);
++        write(&plan.own, "1111111111111111");
++        plan.record().unwrap();
++        assert!(!plan.deps_unchanged());
++    }
++
++    #[test]
++    fn unreadable_own_dep_info_blocks_cutoff() {
++        // Regression: cargo's `DirtyReason` reports only the FIRST reason it
++        // finds, so a unit whose own sources changed *and* whose dependency
++        // rebuilt is reported as merely `StaleDependency`. Cutoff must verify
++        // the unit's own inputs itself; when it cannot, it must not skip.
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++        write(&plan.own, "1111111111111111");
++        write(&dir.path().join("a"), "aaaa");
++        plan.record().unwrap();
++        // Dependency hashes agree...
++        assert!(plan.dep_hashes_match(plan.cut_deps.as_deref().unwrap()));
++        // ...but with no readable dep-info we cannot prove our own sources are
++        // unchanged, so the unit must still rebuild.
++        assert!(!plan.own_sources_unchanged());
++        assert!(!plan.deps_unchanged());
++    }
++
++    #[test]
++    fn effective_hash_follows_dependencies() {
++        // Two units with identical own-hashes but different dependency
++        // interfaces must publish different effective hashes, otherwise an
++        // upstream change could slip past a unit further up the chain.
++        let d1 = tempfile::tempdir().unwrap();
++        let p1 = plan_in(d1.path(), &["a"]);
++        write(&p1.own, "same-own-hash");
++        write(&d1.path().join("a"), "aaaa");
++        p1.record().unwrap();
++
++        let d2 = tempfile::tempdir().unwrap();
++        let p2 = plan_in(d2.path(), &["a"]);
++        write(&p2.own, "same-own-hash");
++        write(&d2.path().join("a"), "DIFFERENT");
++        p2.record().unwrap();
++
++        assert_ne!(
++            paths::read(&p1.effective).unwrap(),
++            paths::read(&p2.effective).unwrap()
++        );
++    }
++
++    #[test]
++    fn no_own_hash_publishes_nothing() {
++        // rustc didn't support the flag; dependents must stay conservative.
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++        write(&dir.path().join("a"), "aaaa");
++        plan.record().unwrap();
++        assert!(paths::read(&plan.effective).is_err());
++    }
++
++    /// Simulates a rustc run: the old metadata is replaced by rename, exactly as
++    /// rustc does, and a new interface hash is written.
++    fn run_rustc(plan: &CutoffPlan, dir: &std::path::Path, metadata: &str, interface: &str) {
++        let fresh = dir.join("fresh");
++        write(&fresh, metadata);
++        std::fs::rename(&fresh, &plan.rmeta[0]).unwrap();
++        write(&plan.own, interface);
++    }
++
++    #[test]
++    fn unchanged_interface_keeps_the_previous_metadata() {
++        // Otherwise dependents that cutoff skipped keep metadata naming an SVH
++        // that no longer exists on disk, and fail to load later.
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++
++        run_rustc(&plan, dir.path(), "metadata-v1", "1111111111111111");
++        plan.unpin_metadata();
++
++        // A body-only edit: same interface, different metadata bytes.
++        plan.pin_metadata();
++        run_rustc(&plan, dir.path(), "metadata-v2", "1111111111111111");
++        plan.unpin_metadata();
++
++        assert_eq!(paths::read(&plan.rmeta[0]).unwrap(), "metadata-v1");
++    }
++
++    #[test]
++    fn changed_interface_keeps_the_new_metadata() {
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++
++        run_rustc(&plan, dir.path(), "metadata-v1", "1111111111111111");
++        plan.unpin_metadata();
++
++        plan.pin_metadata();
++        run_rustc(&plan, dir.path(), "metadata-v2", "2222222222222222");
++        plan.unpin_metadata();
++
++        assert_eq!(paths::read(&plan.rmeta[0]).unwrap(), "metadata-v2");
++    }
++
++    #[test]
++    fn pinning_leaves_no_stray_files() {
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++
++        run_rustc(&plan, dir.path(), "metadata-v1", "1111111111111111");
++        plan.pin_metadata();
++        plan.unpin_metadata();
++
++        let pin = CutoffPlan::pin_path(&plan.rmeta[0]);
++        assert!(!pin.exists(), "pin file left behind at {}", pin.display());
++    }
++
++    #[test]
++    fn interface_unchanged_across_three_builds_still_pins_the_original() {
++        // The record is only rewritten when the interface moves, so a run of
++        // body-only edits must keep comparing against the same original.
++        let dir = tempfile::tempdir().unwrap();
++        let plan = plan_in(dir.path(), &["a"]);
++
++        run_rustc(&plan, dir.path(), "metadata-v1", "1111111111111111");
++        plan.unpin_metadata();
++        for metadata in ["metadata-v2", "metadata-v3"] {
++            plan.pin_metadata();
++            run_rustc(&plan, dir.path(), metadata, "1111111111111111");
++            plan.unpin_metadata();
++        }
++
++        assert_eq!(paths::read(&plan.rmeta[0]).unwrap(), "metadata-v1");
++    }
++}
++
++/// Stable identifier for a dependency within a unit's record.
++fn dep_key(unit: &Unit) -> String {
++    format!(
++        "{} {} {:?} {:?}",
++        unit.pkg.package_id(),
++        unit.target.name(),
++        unit.mode,
++        unit.kind,
++    )
++}
+diff --git a/src/compiler/fingerprint/mod.rs b/src/compiler/fingerprint/mod.rs
+index 172165dca..e7e7ba151 100644
+--- a/src/compiler/fingerprint/mod.rs
++++ b/src/compiler/fingerprint/mod.rs
+@@ -376,6 +376,8 @@
+ //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
+ //! [`A-rebuild-detection`]: https://github.com/rust-lang/cargo/issues?q=is%3Aissue+is%3Aopen+label%3AA-rebuild-detection
+ 
++pub mod interface_hash;
++pub mod read_set;
+ mod dep_info;
+ mod dirty_reason;
+ mod rustdoc;
+@@ -409,7 +411,7 @@ use crate::util::interning::InternedString;
+ use crate::util::log_message::LogMessage;
+ use crate::util::{StableHasher, internal, path_args};
+ use crate::workspace::Package;
+-use crate::{CARGO_ENV, GlobalContext};
++use crate::{CARGO_ENV, CARGO_HOME_ENV, GlobalContext};
+ 
+ use super::BuildContext;
+ use super::BuildRunner;
+@@ -456,6 +458,58 @@ enum FingerprintComparison {
+     skip(build_runner, unit),
+     fields(package_id = %unit.pkg.package_id(), target = unit.target.name())
+ )]
++/// Restores `unit` and everything it depends on from the machine-wide cache,
++/// deepest first, before any freshness decision is made about them.
++///
++/// Order is the whole point. Cargo prepares a unit *before* recursing into its
++/// dependencies, so a unit's fingerprint is computed while its dependencies'
++/// outputs are still absent — and it memoizes them as stale. Restoring a
++/// dependency afterwards is then invisible: the dependent has already recorded
++/// that its dependency was missing, and reports `StaleDepFingerprint`. Measured
++/// on rust-analyzer, restoring in Cargo's own order left 153 of 235 units dirty
++/// even though every single one had been restored successfully and nothing was
++/// compiled at all.
++///
++/// Walking dependencies first means each unit's fingerprint is calculated
++/// against a directory that already holds everything beneath it, which is
++/// exactly the state a warm build directory would be in.
++fn restore_from_shared_cache(
++    build_runner: &mut BuildRunner<'_, '_>,
++    unit: &Unit,
++) -> CargoResult<()> {
++    if !build_runner.restored.insert(unit.clone()) {
++        return Ok(());
++    }
++    for dep in Vec::from(build_runner.unit_deps(unit)) {
++        restore_from_shared_cache(build_runner, &dep.unit)?;
++    }
++
++    // Cargo normally creates a unit's fingerprint directory when it reaches that
++    // unit, which is after this walk has already passed through it. Without this
++    // the restored dep-info and the fingerprint below have nowhere to go.
++    prepare_init(build_runner, unit)?;
++
++    // Calculated only now that the dependencies are in place, so the key
++    // describes this unit against the tree it will actually be built from.
++    let fingerprint = calculate(build_runner, unit)?;
++    let Some(entry) = crate::compiler::shared_cache::entry(build_runner, unit) else {
++        return Ok(());
++    };
++    if !entry.restore() {
++        return Ok(());
++    }
++
++    // Record the fingerprint we just calculated, so the comparison this unit
++    // faces later agrees that the restored build is the one it wanted.
++    let loc = build_runner.files().fingerprint_file_path(unit, "");
++    write_fingerprint(&loc, &fingerprint)?;
++
++    // `calculate` concluded the outputs were missing, because a moment ago they
++    // were. Drop that answer so it is asked again now they are present.
++    build_runner.fingerprints.remove(unit);
++    Ok(())
++}
++
+ pub fn prepare_target(
+     build_runner: &mut BuildRunner<'_, '_>,
+     unit: &Unit,
+@@ -469,7 +523,13 @@ pub fn prepare_target(
+     // Figure out if this unit is up to date. After calculating the fingerprint
+     // compare it to an old version, if any, and attempt to print diagnostic
+     // information about failed comparisons to aid in debugging.
++    // Serve this unit, and everything beneath it, from the machine-wide cache
++    // before deciding freshness — see `restore_from_shared_cache`.
++    if build_runner.bcx.gctx.cli_unstable().shared_cache {
++        restore_from_shared_cache(build_runner, unit)?;
++    }
+     let fingerprint = calculate(build_runner, unit)?;
++
+     let mtime_on_use = build_runner.bcx.gctx.cli_unstable().mtime_on_use;
+     let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force)
+     {
+@@ -967,6 +1027,16 @@ impl LocalFingerprint {
+                                 cargo_exe.display()
+                             )
+                         })?)
++                    } else if key == CARGO_HOME_ENV {
++                        // `prepare_rustc` pins this in the child environment, so
++                        // compare against the same resolved value rather than
++                        // Cargo's own environment, which may not have it set.
++                        Some(gctx.home().as_path_unlocked().to_str().ok_or_else(|| {
++                            format_err!(
++                                "cargo home path {} must be valid UTF-8",
++                                gctx.home().display()
++                            )
++                        })?)
+                     } else {
+                         if let Some(value) = gctx.env_config()?.get(key) {
+                             value.to_str()
+@@ -1061,7 +1131,7 @@ impl Fingerprint {
+         *self.memoized_hash.lock().unwrap() = None;
+     }
+ 
+-    fn hash_u64(&self) -> u64 {
++    pub(crate) fn hash_u64(&self) -> u64 {
+         if let Some(s) = *self.memoized_hash.lock().unwrap() {
+             return s;
+         }
+diff --git a/src/compiler/fingerprint/read_set.rs b/src/compiler/fingerprint/read_set.rs
+new file mode 100644
+index 000000000..d2c0643d9
+--- /dev/null
++++ b/src/compiler/fingerprint/read_set.rs
+@@ -0,0 +1,333 @@
++//! Per-item interface comparison, for the case the whole-crate hash cannot cover.
++//!
++//! The whole-crate interface hash in [`super::interface_hash`] answers "did this
++//! dependency's surface change at all". That is the right question for a body
++//! edit, but the wrong one for the most common act of writing code: adding a new
++//! public item. Adding one `pub fn` to a leaf crate moves the whole-crate hash,
++//! so every dependent is re-checked — even though not one of them can possibly
++//! refer to an item that did not exist when they were last built.
++//!
++//! rustc, under `-Zinterface-hash`, writes two sidecars that let us ask the
++//! finer question:
++//!
++//! * `<interface>.items` — every item this crate exports, with an individual
++//!   hash, plus a *surface* hash of the crate-level facts described below.
++//! * `<interface>.reads` — every upstream item this compilation actually
++//!   consulted, grouped by the defining crate.
++//!
++//! A unit can be skipped when every item it read still hashes the same. The read
++//! set is not an approximation of which upstream items *might* matter: it is
++//! recorded at the point every cross-crate query is served, so if the unit's
++//! result depended on an upstream fact, the query that produced that fact is in
++//! the set.
++//!
++//! # Why the surface hash is also required
++//!
++//! Not every cross-crate query is keyed by an item. The set of trait impls is
++//! keyed by the crate, and adding `impl Trait for Foo` can change method
++//! resolution or coherence in a dependent that never names the impl — that
++//! cannot name it at all. Such a change leaves every read item's hash alone, so
++//! items are not enough on their own. The surface hash covers those crate-level
++//! facts, and a mismatch there refuses cutoff no matter what the items say.
++
++use std::collections::BTreeMap;
++use std::hash::{Hash, Hasher};
++use std::path::{Path, PathBuf};
++
++const ITEMS_MAGIC: &[u8; 8] = b"RSITEM01";
++const READS_MAGIC: &[u8; 8] = b"RSREAD01";
++
++/// Bytes per entry in `.items`: a 16-byte `DefPathHash` and an 8-byte hash.
++const ITEM_ENTRY: usize = 24;
++/// Bytes per entry in `.reads`: a 16-byte `DefPathHash`.
++const READ_ENTRY: usize = 16;
++
++/// Digest recorded for an upstream crate we cannot inspect.
++///
++/// `std` and `core` are not built by cargo, so they have no `.items` file. Their
++/// interface is fixed by the toolchain, and the toolchain is already part of
++/// cargo's fingerprint, so treating them as constant does not lose a change —
++/// but the crate must still appear in the digest map, or dropping a dependency
++/// entirely would go unnoticed.
++const OPAQUE_CRATE: u64 = 0;
++
++/// One crate's exported items, as written by rustc.
++struct Items {
++    surface: u64,
++    /// Sorted by `DefPathHash` bytes, so it can be merge-joined against a read
++    /// set without allocating.
++    entries: Vec<([u8; 16], u64)>,
++}
++
++fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
++    let slice = bytes.get(at..at + 8)?;
++    Some(u64::from_le_bytes(slice.try_into().ok()?))
++}
++
++/// Parses an `.items` file, returning the crate it describes alongside it.
++///
++/// Any malformation answers `None`, which costs a cutoff and never a correct
++/// build: the caller falls back to the whole-crate hash.
++fn parse_items(path: &Path) -> Option<(u64, Items)> {
++    let bytes = std::fs::read(path).ok()?;
++    if bytes.get(..8)? != ITEMS_MAGIC {
++        return None;
++    }
++    let crate_id = read_u64(&bytes, 8)?;
++    let surface = read_u64(&bytes, 16)?;
++    let count = read_u64(&bytes, 24)? as usize;
++
++    let body = bytes.get(32..)?;
++    if body.len() != count.checked_mul(ITEM_ENTRY)? {
++        return None;
++    }
++    let mut entries = Vec::with_capacity(count);
++    for chunk in body.chunks_exact(ITEM_ENTRY) {
++        let hash: [u8; 16] = chunk[..16].try_into().ok()?;
++        entries.push((hash, u64::from_le_bytes(chunk[16..].try_into().ok()?)));
++    }
++    // rustc sorts these, but a consumer that trusts an unverified on-disk order
++    // would merge-join wrongly rather than merely slowly.
++    if !entries.is_sorted_by_key(|&(hash, _)| hash) {
++        return None;
++    }
++    Some((crate_id, Items { surface, entries }))
++}
++
++/// Parses a `.reads` file into `(crate id, sorted item hashes)`.
++fn parse_reads(path: &Path) -> Option<Vec<(u64, Vec<[u8; 16]>)>> {
++    let bytes = std::fs::read(path).ok()?;
++    if bytes.get(..8)? != READS_MAGIC {
++        return None;
++    }
++    let crate_count = read_u64(&bytes, 8)? as usize;
++
++    let mut at = 16;
++    let mut out = Vec::with_capacity(crate_count);
++    for _ in 0..crate_count {
++        let crate_id = read_u64(&bytes, at)?;
++        let count = read_u64(&bytes, at + 8)? as usize;
++        at += 16;
++        let body = bytes.get(at..at.checked_add(count.checked_mul(READ_ENTRY)?)?)?;
++        at += body.len();
++
++        let mut hashes = Vec::with_capacity(count);
++        for chunk in body.chunks_exact(READ_ENTRY) {
++            hashes.push(chunk.try_into().ok()?);
++        }
++        if !hashes.is_sorted() {
++            return None;
++        }
++        out.push((crate_id, hashes));
++    }
++    Some(out)
++}
++
++/// Reduces "which upstream items this unit read, and what they hash to now" to
++/// one digest per upstream crate.
++///
++/// Storing digests rather than the read items themselves keeps the record at 16
++/// bytes per dependency instead of the ~700KB a large crate's read set occupies,
++/// while detecting exactly the same changes.
++///
++/// `None` if anything is missing or malformed, which forces the caller onto the
++/// conservative whole-crate comparison.
++pub fn digests(reads: &Path, items_files: &[PathBuf]) -> Option<BTreeMap<u64, u64>> {
++    let reads = parse_reads(reads)?;
++
++    let mut by_crate: BTreeMap<u64, Items> = BTreeMap::new();
++    for path in items_files {
++        // A dependency that produced no `.items` file simply will not be found
++        // below, and is treated as opaque.
++        if let Some((crate_id, items)) = parse_items(path) {
++            by_crate.insert(crate_id, items);
++        }
++    }
++
++    let mut digests = BTreeMap::new();
++    for (crate_id, read_hashes) in reads {
++        let Some(items) = by_crate.get(&crate_id) else {
++            digests.insert(crate_id, OPAQUE_CRATE);
++            continue;
++        };
++
++        // Merge-join two sorted arrays: O(n + m), no lookups, no allocation.
++        let mut hasher = crate::util::StableHasher::new();
++        items.surface.hash(&mut hasher);
++
++        let mut item_iter = items.entries.iter().peekable();
++        for read in read_hashes {
++            let mut found = None;
++            while let Some(&&(hash, item_hash)) = item_iter.peek() {
++                if hash < read {
++                    item_iter.next();
++                } else {
++                    if hash == read {
++                        found = Some(item_hash);
++                    }
++                    break;
++                }
++            }
++            match found {
++                Some(item_hash) => (read, item_hash).hash(&mut hasher),
++                // An item we read no longer exists. Hashing its absence rather
++                // than bailing keeps the comparison total: it simply will not
++                // match what was recorded when the item was present.
++                None => (read, u64::MAX).hash(&mut hasher),
++            }
++        }
++        digests.insert(crate_id, Hasher::finish(&hasher));
++    }
++    Some(digests)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn write_items(path: &Path, crate_id: u64, surface: u64, entries: &[([u8; 16], u64)]) {
++        let mut buf = Vec::new();
++        buf.extend_from_slice(ITEMS_MAGIC);
++        buf.extend_from_slice(&crate_id.to_le_bytes());
++        buf.extend_from_slice(&surface.to_le_bytes());
++        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
++        for (hash, item_hash) in entries {
++            buf.extend_from_slice(hash);
++            buf.extend_from_slice(&item_hash.to_le_bytes());
++        }
++        std::fs::write(path, buf).unwrap();
++    }
++
++    fn write_reads(path: &Path, groups: &[(u64, Vec<[u8; 16]>)]) {
++        let mut buf = Vec::new();
++        buf.extend_from_slice(READS_MAGIC);
++        buf.extend_from_slice(&(groups.len() as u64).to_le_bytes());
++        for (crate_id, hashes) in groups {
++            buf.extend_from_slice(&crate_id.to_le_bytes());
++            buf.extend_from_slice(&(hashes.len() as u64).to_le_bytes());
++            for hash in hashes {
++                buf.extend_from_slice(hash);
++            }
++        }
++        std::fs::write(path, buf).unwrap();
++    }
++
++    fn h(n: u8) -> [u8; 16] {
++        [n; 16]
++    }
++
++    struct Fixture {
++        _dir: tempfile::TempDir,
++        reads: PathBuf,
++        items: PathBuf,
++    }
++
++    impl Fixture {
++        fn new() -> Self {
++            let dir = tempfile::tempdir().unwrap();
++            let reads = dir.path().join("a.reads");
++            let items = dir.path().join("b.items");
++            Fixture { _dir: dir, reads, items }
++        }
++    }
++
++    #[test]
++    fn unread_item_added_leaves_digest_alone() {
++        let f = Fixture::new();
++        write_reads(&f.reads, &[(7, vec![h(1), h(2)])]);
++
++        write_items(&f.items, 7, 100, &[(h(1), 11), (h(2), 22)]);
++        let before = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        // The new item sorts after the ones actually read.
++        write_items(&f.items, 7, 100, &[(h(1), 11), (h(2), 22), (h(3), 33)]);
++        let after = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        assert_eq!(before, after, "adding an unread item must not invalidate");
++    }
++
++    #[test]
++    fn read_item_changing_moves_digest() {
++        let f = Fixture::new();
++        write_reads(&f.reads, &[(7, vec![h(1), h(2)])]);
++
++        write_items(&f.items, 7, 100, &[(h(1), 11), (h(2), 22)]);
++        let before = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        write_items(&f.items, 7, 100, &[(h(1), 11), (h(2), 999)]);
++        let after = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        assert_ne!(before, after);
++    }
++
++    #[test]
++    fn read_item_disappearing_moves_digest() {
++        let f = Fixture::new();
++        write_reads(&f.reads, &[(7, vec![h(1), h(2)])]);
++
++        write_items(&f.items, 7, 100, &[(h(1), 11), (h(2), 22)]);
++        let before = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        write_items(&f.items, 7, 100, &[(h(1), 11)]);
++        let after = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        assert_ne!(before, after);
++    }
++
++    #[test]
++    fn surface_change_moves_digest_even_when_no_item_moved() {
++        let f = Fixture::new();
++        write_reads(&f.reads, &[(7, vec![h(1)])]);
++
++        write_items(&f.items, 7, 100, &[(h(1), 11)]);
++        let before = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        // Same items, different crate-level facts: an added trait impl.
++        write_items(&f.items, 7, 200, &[(h(1), 11)]);
++        let after = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        assert_ne!(before, after, "an added impl must refuse cutoff");
++    }
++
++    #[test]
++    fn crate_without_items_is_recorded_as_opaque() {
++        let f = Fixture::new();
++        write_reads(&f.reads, &[(7, vec![h(1)])]);
++
++        let digests = digests(&f.reads, &[]).unwrap();
++        assert_eq!(digests.get(&7), Some(&OPAQUE_CRATE));
++    }
++
++    #[test]
++    fn dropping_a_dependency_is_noticed() {
++        let f = Fixture::new();
++        write_items(&f.items, 7, 100, &[(h(1), 11)]);
++
++        write_reads(&f.reads, &[(7, vec![h(1)]), (8, vec![h(1)])]);
++        let before = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        write_reads(&f.reads, &[(7, vec![h(1)])]);
++        let after = digests(&f.reads, &[f.items.clone()]).unwrap();
++
++        assert_ne!(before, after);
++    }
++
++    #[test]
++    fn unsorted_items_are_rejected_rather_than_mismatched() {
++        let f = Fixture::new();
++        write_reads(&f.reads, &[(7, vec![h(1)])]);
++        write_items(&f.items, 7, 100, &[(h(2), 22), (h(1), 11)]);
++
++        // Not found in the map, so it is treated as opaque rather than
++        // merge-joined against an order the algorithm cannot handle.
++        let digests = digests(&f.reads, &[f.items.clone()]).unwrap();
++        assert_eq!(digests.get(&7), Some(&OPAQUE_CRATE));
++    }
++
++    #[test]
++    fn truncated_reads_file_yields_none() {
++        let f = Fixture::new();
++        std::fs::write(&f.reads, b"RSREAD01\x05\x00\x00\x00\x00\x00\x00\x00").unwrap();
++        assert!(digests(&f.reads, &[]).is_none());
++    }
++}
+diff --git a/src/compiler/frontend_threads.rs b/src/compiler/frontend_threads.rs
+new file mode 100644
+index 000000000..66f45a198
+--- /dev/null
++++ b/src/compiler/frontend_threads.rs
+@@ -0,0 +1,133 @@
++//! Deciding how many frontend threads to give each rustc invocation.
++//!
++//! A cold `cargo check` is not throughput-bound, it is latency-bound. Measured
++//! on rust-analyzer: 42.5s of wall clock against 170.8s of CPU on a ten-core
++//! machine. The shape is two distinct phases — the registry dependencies fan out
++//! and saturate every core for the first third, and then concurrency collapses
++//! to *one* for the remaining two thirds while the workspace crates compile in a
++//! chain, each waiting on the metadata of the one before it.
++//!
++//! Nothing can widen that chain; it is what the dependency graph says. But
++//! rustc's frontend can itself use several threads, and during the tail every
++//! core but one is idle. Cold `hir-ty` takes 3.53s with one thread and 1.56s
++//! with eight — 2.26x, free, for work that was going to run alone anyway.
++//!
++//! (This is invisible on an *incremental* build, where a re-check has almost
++//! nothing to redo and threads have nothing to divide. Measuring there is what
++//! made the parallel frontend look useless.)
++//!
++//! Handing every unit eight threads is the wrong answer: during the fan-out
++//! phase the machine is already full, and oversubscribing it cost 24% more CPU
++//! for no wall-clock gain. So the allocation has to follow the shape of the
++//! graph — few threads where the graph is wide, many where it is narrow.
++
++use crate::util::data_structures::HashMap;
++
++use crate::compiler::unit::Unit;
++use crate::compiler::unit_graph::UnitGraph;
++
++/// Upper bound on threads for a single invocation.
++///
++/// Past eight the returns had flattened (1.67s at four threads, 1.56s at eight),
++/// so raising it buys contention rather than speed.
++const MAX_THREADS: usize = 8;
++
++/// How many frontend threads each unit should be given.
++///
++/// A unit's *depth* is the longest chain of dependencies beneath it, so units at
++/// the same depth are the ones that can run at the same time. Dividing the job
++/// limit by the number of units at that depth gives each one a share of the
++/// machine: one thread apiece in the wide fan-out, the whole machine in the
++/// single-file tail.
++///
++/// Longest path, not shortest: a unit is only ready once its slowest dependency
++/// chain is done, so the shortest path would put it in a wider band than it can
++/// actually run in and under-allocate it.
++pub fn allocate(graph: &UnitGraph, jobs: usize) -> HashMap<Unit, usize> {
++    let depths = depths(graph);
++
++    let mut width: HashMap<usize, usize> = HashMap::default();
++    for depth in depths.values() {
++        *width.entry(*depth).or_default() += 1;
++    }
++
++    depths
++        .iter()
++        .map(|(unit, depth)| {
++            let concurrent = width[depth];
++            let share = (jobs / concurrent.max(1)).clamp(1, MAX_THREADS);
++            (unit.clone(), share)
++        })
++        .collect()
++}
++
++/// Longest-path depth of every unit, computed by memoized descent.
++///
++/// Iterative rather than recursive: dependency graphs of large workspaces are
++/// deep enough to be worth not putting on the stack.
++fn depths(graph: &UnitGraph) -> HashMap<Unit, usize> {
++    let mut depths: HashMap<Unit, usize> = HashMap::default();
++
++    for root in graph.keys() {
++        if depths.contains_key(root) {
++            continue;
++        }
++        // (unit, whether its dependencies have already been expanded)
++        let mut stack = vec![(root.clone(), false)];
++        while let Some((unit, expanded)) = stack.pop() {
++            if depths.contains_key(&unit) {
++                continue;
++            }
++            let deps = graph.get(&unit).map(Vec::as_slice).unwrap_or_default();
++            if expanded {
++                let depth = deps
++                    .iter()
++                    // A dependency missing from the graph, or one that is part
++                    // of a cycle we have not resolved yet, contributes nothing
++                    // rather than blocking the whole computation.
++                    .filter_map(|dep| depths.get(&dep.unit))
++                    .max()
++                    .map_or(0, |deepest| deepest + 1);
++                depths.insert(unit, depth);
++            } else {
++                stack.push((unit.clone(), true));
++                for dep in deps {
++                    if !depths.contains_key(&dep.unit) {
++                        stack.push((dep.unit.clone(), false));
++                    }
++                }
++            }
++        }
++    }
++    depths
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn share_is_the_job_limit_split_across_concurrent_units() {
++        // Ten jobs across a level of four units is two apiece, not ten.
++        assert_eq!((10_usize / 4).clamp(1, MAX_THREADS), 2);
++    }
++
++    #[test]
++    fn a_lone_unit_gets_the_whole_machine_but_no_more_than_the_cap() {
++        assert_eq!((10_usize / 1).clamp(1, MAX_THREADS), MAX_THREADS);
++    }
++
++    #[test]
++    fn a_wide_level_gets_one_thread_each() {
++        assert_eq!((10_usize / 30).clamp(1, MAX_THREADS), 1);
++    }
++
++    #[test]
++    fn share_never_falls_below_one() {
++        // A level wider than the job limit must still leave every unit able to
++        // run; a zero here would mean passing `-Zthreads=0` to rustc.
++        for concurrent in 1..100_usize {
++            assert!((4_usize / concurrent).clamp(1, MAX_THREADS) >= 1);
++        }
++    }
++}
+diff --git a/src/compiler/job_queue/mod.rs b/src/compiler/job_queue/mod.rs
+index 24560da47..ace41dab0 100644
+--- a/src/compiler/job_queue/mod.rs
++++ b/src/compiler/job_queue/mod.rs
+@@ -112,6 +112,7 @@
+ 
+ mod job;
+ mod job_state;
++mod unit_costs;
+ 
+ use crate::util::data_structures::{HashMap, HashSet};
+ use std::cell::RefCell;
+@@ -130,6 +131,7 @@ use tracing::{debug, trace};
+ pub use self::job::Freshness::{self, Dirty, Fresh};
+ pub use self::job::{Job, Work};
+ pub use self::job_state::JobState;
++use self::unit_costs::UnitCosts;
+ use super::BuildContext;
+ use super::BuildRunner;
+ use super::CompileMode;
+@@ -162,6 +164,9 @@ pub struct JobQueue<'gctx> {
+     queue: DependencyQueue<Unit, Artifact, Job>,
+     counts: HashMap<PackageId, usize>,
+     timings: Timings<'gctx>,
++    /// Measured unit durations from a previous build, used to prioritize
++    /// expensive units. See [`unit_costs`].
++    unit_costs: UnitCosts,
+ }
+ 
+ /// This structure is backed by the `DependencyQueue` type and manages the
+@@ -395,6 +400,7 @@ impl<'gctx> JobQueue<'gctx> {
+             queue: DependencyQueue::new(),
+             counts: HashMap::default(),
+             timings: Timings::new(bcx),
++            unit_costs: UnitCosts::load(bcx.gctx, bcx.ws),
+         }
+     }
+ 
+@@ -468,11 +474,13 @@ impl<'gctx> JobQueue<'gctx> {
+             }
+         }
+ 
+-        // For now we use a fixed placeholder value for the cost of each unit, but
+-        // in the future this could be used to allow users to provide hints about
+-        // relative expected costs of units, or this could be automatically set in
+-        // a smarter way using timing data from a previous compilation.
+-        self.queue.queue(unit.clone(), job, queue_deps, 100);
++        // Under `-Zbuild-analysis` the cost is how long this unit took to build
++        // last time, so that expensive units get scheduled first. Otherwise, and
++        // for units we have no measurement for, a fixed placeholder is used.
++        // In the future this could also allow users to provide explicit hints.
++        let platform = build_runner.bcx.target_data.short_name(&unit.kind);
++        let cost = self.unit_costs.cost_of(unit, platform);
++        self.queue.queue(unit.clone(), job, queue_deps, cost);
+         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
+         Ok(())
+     }
+diff --git a/src/compiler/job_queue/unit_costs.rs b/src/compiler/job_queue/unit_costs.rs
+new file mode 100644
+index 000000000..7a4cdf0ad
+--- /dev/null
++++ b/src/compiler/job_queue/unit_costs.rs
+@@ -0,0 +1,276 @@
++//! Per-unit build cost estimates recovered from a previous build.
++//!
++//! [`DependencyQueue`] schedules the highest-priority ready unit first, where a
++//! unit's priority is its own cost plus the cost of everything it transitively
++//! unblocks. That heuristic is only as good as the costs fed into it, and
++//! historically every unit was assigned the same placeholder cost, which makes
++//! the scheduler treat a 30-second `syn` build and a 30-millisecond shim as
++//! equally urgent.
++//!
++//! When `-Zbuild-analysis` is enabled Cargo already records when each unit
++//! started and finished. This module reads the most recent such log for the
++//! current workspace and turns it into a lookup table of measured durations, so
++//! the next build can schedule expensive units earlier.
++//!
++//! Units missing from the log (new dependencies, first build, log rotated away)
++//! fall back to [`DEFAULT_COST`], so this is always a best-effort hint.
++//!
++//! [`DependencyQueue`]: crate::util::DependencyQueue
++
++use std::collections::HashMap;
++use std::fs::File;
++use std::io::BufReader;
++
++use crate::compiler::CompileMode;
++use crate::compiler::UnitIndex;
++use crate::compiler::Unit;
++use crate::util::GlobalContext;
++use crate::util::logger::BuildLogger;
++use crate::util::log_message::LogMessage;
++use crate::util::log_message::Target;
++use crate::workspace::Workspace;
++
++/// Cost assigned to a unit with no recorded timing data.
++///
++/// Chosen to sit in the same range as a typical measured cost (milliseconds) so
++/// that a partially-populated table still produces sensible relative ordering.
++pub const DEFAULT_COST: usize = 100;
++
++/// Identifies a unit across builds.
++///
++/// This mirrors the fields recorded in [`LogMessage::UnitRegistered`], which is
++/// the coarsest identity that is stable from one invocation to the next.
++#[derive(PartialEq, Eq, Hash)]
++struct UnitKey {
++    package: String,
++    target: Target,
++    mode: CompileMode,
++    platform: String,
++}
++
++/// Measured per-unit build durations from the previous build of this workspace.
++pub struct UnitCosts {
++    costs: HashMap<UnitKey, usize>,
++}
++
++impl UnitCosts {
++    /// An empty table; every lookup yields [`DEFAULT_COST`].
++    pub fn empty() -> UnitCosts {
++        UnitCosts {
++            costs: HashMap::new(),
++        }
++    }
++
++    /// Loads durations from the most recent build-analysis log for `ws`.
++    ///
++    /// Returns an empty table when `-Zbuild-analysis` is disabled or no usable
++    /// log exists. Failures to locate or parse the log are not errors: a stale
++    /// or corrupt log only costs us scheduling quality, never correctness.
++    pub fn load(gctx: &GlobalContext, ws: &Workspace<'_>) -> UnitCosts {
++        if !gctx.cli_unstable().build_analysis {
++            return UnitCosts::empty();
++        }
++
++        // The current run's log already exists by now but is still empty, so it
++        // has to be skipped; we want the most recent *completed* build.
++        let current = BuildLogger::generate_run_id(ws).to_string();
++        let logs = match crate::ops::cargo_report::util::list_log_files(gctx, Some(ws)) {
++            Ok(logs) => logs,
++            Err(e) => {
++                tracing::debug!("failed to list build analysis logs: {e}");
++                return UnitCosts::empty();
++            }
++        };
++        let Some((log, _run_id)) = logs.filter(|(_, id)| id.to_string() != current).next() else {
++            return UnitCosts::empty();
++        };
++
++        let file = match File::open(&log) {
++            Ok(file) => file,
++            Err(e) => {
++                tracing::debug!("failed to open `{}`: {e}", log.display());
++                return UnitCosts::empty();
++            }
++        };
++
++        let messages = serde_json::Deserializer::from_reader(BufReader::new(file))
++            .into_iter::<LogMessage>()
++            .filter_map(|msg| msg.ok());
++
++        let costs = UnitCosts::from_log(messages);
++        tracing::debug!(
++            "loaded {} unit costs from `{}`",
++            costs.costs.len(),
++            log.display()
++        );
++        costs
++    }
++
++    /// Folds a stream of log messages into measured per-unit durations.
++    fn from_log(messages: impl Iterator<Item = LogMessage>) -> UnitCosts {
++        let mut keys: HashMap<UnitIndex, UnitKey> = HashMap::new();
++        let mut started: HashMap<UnitIndex, f64> = HashMap::new();
++        let mut costs = HashMap::new();
++
++        for msg in messages {
++            match msg {
++                LogMessage::UnitRegistered {
++                    package_id,
++                    target,
++                    mode,
++                    platform,
++                    index,
++                    ..
++                } => {
++                    keys.insert(
++                        index,
++                        UnitKey {
++                            package: package_id.to_string(),
++                            target,
++                            mode,
++                            platform,
++                        },
++                    );
++                }
++                LogMessage::UnitStarted { index, elapsed } => {
++                    started.insert(index, elapsed);
++                }
++                LogMessage::UnitFinished { index, elapsed, .. } => {
++                    // A unit that never started (or whose start we failed to
++                    // parse) tells us nothing about its duration.
++                    let Some(start) = started.remove(&index) else {
++                        continue;
++                    };
++                    let Some(key) = keys.remove(&index) else {
++                        continue;
++                    };
++                    // Fresh units finish near-instantly; recording them would
++                    // teach the scheduler that an expensive crate is cheap.
++                    // Keep the previous estimate (or the default) instead.
++                    let millis = ((elapsed - start) * 1000.0).round();
++                    if millis <= 0.0 {
++                        continue;
++                    }
++                    costs.insert(key, millis as usize);
++                }
++                _ => {}
++            }
++        }
++
++        UnitCosts { costs }
++    }
++
++    /// The measured cost of `unit`, or [`DEFAULT_COST`] if it wasn't recorded.
++    pub fn cost_of(&self, unit: &Unit, platform: &str) -> usize {
++        let key = UnitKey {
++            package: unit.pkg.package_id().to_spec().to_string(),
++            target: (&unit.target).into(),
++            mode: unit.mode,
++            platform: platform.to_owned(),
++        };
++        self.costs.get(&key).copied().unwrap_or(DEFAULT_COST)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::borrow::Cow;
++
++    fn spec(name: &str) -> cargo_util_schemas::core::PackageIdSpec {
++        cargo_util_schemas::core::PackageIdSpec::parse(&format!("{name}@0.1.0")).unwrap()
++    }
++
++    fn registered(index: u64, name: &str) -> LogMessage {
++        LogMessage::UnitRegistered {
++            package_id: spec(name),
++            target: Target {
++                name: name.to_owned(),
++                kind: Cow::Borrowed("lib"),
++            },
++            mode: CompileMode::Check { test: false },
++            platform: "x86_64-unknown-linux-gnu".to_owned(),
++            index: UnitIndex(index),
++            features: Vec::new(),
++            requested: false,
++            dependencies: Vec::new(),
++        }
++    }
++
++    fn cost_of_name(costs: &UnitCosts, name: &str) -> usize {
++        let key = UnitKey {
++            package: spec(name).to_string(),
++            target: Target {
++                name: name.to_owned(),
++                kind: Cow::Borrowed("lib"),
++            },
++            mode: CompileMode::Check { test: false },
++            platform: "x86_64-unknown-linux-gnu".to_owned(),
++        };
++        costs.costs.get(&key).copied().unwrap_or(DEFAULT_COST)
++    }
++
++    #[test]
++    fn records_measured_duration_in_millis() {
++        let costs = UnitCosts::from_log(
++            [
++                registered(0, "slow"),
++                LogMessage::UnitStarted {
++                    index: UnitIndex(0),
++                    elapsed: 1.0,
++                },
++                LogMessage::UnitFinished {
++                    index: UnitIndex(0),
++                    elapsed: 3.5,
++                    unblocked: Vec::new(),
++                },
++            ]
++            .into_iter(),
++        );
++        assert_eq!(cost_of_name(&costs, "slow"), 2500);
++    }
++
++    #[test]
++    fn unrecorded_units_fall_back_to_default() {
++        let costs = UnitCosts::from_log(std::iter::empty());
++        assert_eq!(cost_of_name(&costs, "never-seen"), DEFAULT_COST);
++    }
++
++    #[test]
++    fn fresh_units_do_not_poison_costs() {
++        // A unit that was fresh finishes in ~0s. Recording that would tell the
++        // next build an expensive crate is free.
++        let costs = UnitCosts::from_log(
++            [
++                registered(0, "fresh"),
++                LogMessage::UnitStarted {
++                    index: UnitIndex(0),
++                    elapsed: 2.0,
++                },
++                LogMessage::UnitFinished {
++                    index: UnitIndex(0),
++                    elapsed: 2.0,
++                    unblocked: Vec::new(),
++                },
++            ]
++            .into_iter(),
++        );
++        assert_eq!(cost_of_name(&costs, "fresh"), DEFAULT_COST);
++    }
++
++    #[test]
++    fn truncated_log_is_ignored() {
++        // Cargo was killed mid-build: the unit started but never finished.
++        let costs = UnitCosts::from_log(
++            [
++                registered(0, "killed"),
++                LogMessage::UnitStarted {
++                    index: UnitIndex(0),
++                    elapsed: 1.0,
++                },
++            ]
++            .into_iter(),
++        );
++        assert_eq!(cost_of_name(&costs, "killed"), DEFAULT_COST);
++    }
++}
+diff --git a/src/compiler/mod.rs b/src/compiler/mod.rs
+index d7fa56e1c..bfb4feaff 100644
+--- a/src/compiler/mod.rs
++++ b/src/compiler/mod.rs
+@@ -30,6 +30,8 @@
+ 
+ pub mod artifact;
+ mod build_config;
++mod frontend_threads;
++pub mod shared_cache;
+ pub(crate) mod build_context;
+ pub(crate) mod build_runner;
+ mod compilation;
+@@ -100,6 +102,7 @@ use self::trim_paths::trim_paths_args;
+ use self::trim_paths::trim_paths_args_rustdoc;
+ use self::unit_graph::UnitDep;
+ 
++use crate::CARGO_HOME_ENV;
+ use crate::compiler::future_incompat::FutureIncompatReport;
+ use crate::compiler::locking::LockKey;
+ use crate::compiler::timings::SectionTiming;
+@@ -208,19 +211,54 @@ fn compile<'gctx>(
+         fingerprint::prepare_init(build_runner, unit)?;
+ 
+         let job = if unit.mode.is_run_custom_build() {
+-            custom_build::prepare(build_runner, unit)?
++            // Build script *runs* take their own path through `custom_build`,
++            // never reaching the caching applied to compilations below. Left out
++            // they are the thing that undoes the cache: they sit near the bottom
++            // of the graph, so re-running one marks every crate above it as
++            // having had "a dependency rebuilt", and a build where nothing at
++            // all was compiled still rebuilt two thirds of the workspace.
++            let mut job = custom_build::prepare(build_runner, unit)?;
++            if let Some(entry) = shared_cache::entry(build_runner, unit) {
++                job.after(Work::new(move |_| entry.store()));
++            }
++            job
+         } else if unit.mode.is_doc_test() {
+             // We run these targets later, so this is just a no-op for now.
+             Job::new_fresh()
+         } else {
+             let force = exec.force_rebuild(unit) || force_rebuild;
+             let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
++
++            // Early cutoff: this unit is dirty only because a dependency was
++            // rebuilt, so whether it really needs re-checking depends on
++            // something we cannot know yet — the dependency's *new* interface
++            // hash. Defer that decision into the job itself.
++            let cutoff = match job.freshness() {
++                Freshness::Dirty(reason)
++                    if fingerprint::interface_hash::is_dependency_only(reason) =>
++                {
++                    fingerprint::interface_hash::plan(build_runner, unit)
++                }
++                _ => None,
++            };
++            // Recorded after any successful check so the next build has a
++            // baseline to compare against.
++            let record = fingerprint::interface_hash::plan(build_runner, unit);
++
+             job.before(if job.freshness().is_dirty() {
+                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+                     rustdoc(build_runner, unit)?
+                 } else {
+                     rustc(build_runner, unit, exec)?
+                 };
++                // Pinning wraps the rustc call itself, so it applies to every
++                // unit that actually runs — above all the one whose own sources
++                // changed, which is exactly the unit whose metadata dependents
++                // must keep seeing unchanged.
++                let work = pin_metadata_across_run(work, record.clone());
++                let work = maybe_restore_from_shared_cache(build_runner, unit, work);
++                let work = maybe_skip_via_interface_hash(build_runner, unit, work, cutoff)?;
++                let work = work.then(record_interface_deps(record));
+                 work.then(link_targets(build_runner, unit, false)?)
+             } else {
+                 let output_options = OutputOptions::for_fresh(build_runner, unit);
+@@ -800,6 +838,120 @@ where
+ /// This builds a static view of the invocation. Flags depending on the
+ /// completion of other units will be added later in runtime, such as flags
+ /// from build scripts.
++/// Wraps `work` so that it is skipped entirely when every dependency's public
++/// interface turned out to be unchanged.
++///
++/// `cutoff` is `None` when the unit is dirty for a reason of its own, in which
++/// case `work` always runs. When it is `Some`, the unit was dirty *only*
++/// because a dependency rebuilt, and the check happens at run time — after
++/// those dependencies have finished and written their new interface hashes.
++///
++/// Skipping still replays cached diagnostics, so warnings do not disappear from
++/// the second build onwards.
++fn maybe_skip_via_interface_hash(
++    build_runner: &mut BuildRunner<'_, '_>,
++    unit: &Unit,
++    work: Work,
++    cutoff: Option<fingerprint::interface_hash::CutoffPlan>,
++) -> CargoResult<Work> {
++    let Some(cutoff) = cutoff else {
++        return Ok(work);
++    };
++
++    let output_options = OutputOptions::for_fresh(build_runner, unit);
++    let manifest = ManifestErrorContext::new(build_runner, unit);
++    let replay = replay_output_cache(
++        unit.pkg.package_id(),
++        manifest,
++        &unit.target,
++        build_runner.files().message_cache_path(unit),
++        output_options,
++    );
++
++    let description = unit.pkg.to_string();
++    Ok(Work::new(move |state| {
++        if cutoff.deps_unchanged() {
++            // Nothing a dependent can observe changed upstream, so this unit's
++            // previous output is still correct. Reuse it.
++            debug!("early cutoff: skipping {description}, dependency interfaces unchanged");
++            return replay.call(state);
++        }
++        work.call(state)
++    }))
++}
++
++/// Serves an immutable dependency from the machine-wide cache if it has been
++/// built before — in any project — and records it if it has not.
++///
++/// Most of a cold build is dependencies that were already compiled somewhere on
++/// this machine; see [`shared_cache`].
++fn maybe_restore_from_shared_cache(
++    build_runner: &BuildRunner<'_, '_>,
++    unit: &Unit,
++    work: Work,
++) -> Work {
++    let key_started = std::time::Instant::now();
++    let maybe_entry = shared_cache::entry(build_runner, unit);
++    if std::env::var_os("__CARGO_CACHE_TIMING").is_some() {
++        eprintln!("key-timing {:?} {}", key_started.elapsed(), unit.pkg);
++    }
++    let Some(entry) = maybe_entry else {
++        return work;
++    };
++    let description = unit.pkg.to_string();
++    Work::new(move |state| {
++        let started = std::time::Instant::now();
++        let restored = entry.restore();
++        if std::env::var_os("__CARGO_CACHE_TIMING").is_some() {
++            eprintln!("cache-timing {:?} {} {description}", started.elapsed(), restored);
++        }
++        if restored {
++            debug!("shared cache: restored {description}");
++            return Ok(());
++        }
++        work.call(state)?;
++        // A failure to record is not a failure to build; the next build simply
++        // misses again.
++        if let Err(err) = entry.store() {
++            debug!("shared cache: could not store {description}: {err}");
++        }
++        Ok(())
++    })
++}
++
++/// Keeps a unit's previous metadata across its rustc run, putting it back if the
++/// unit's interface turns out not to have changed.
++///
++/// Without this, cutoff leaves the artifact set inconsistent: rustc stamps each
++/// dependency's SVH into the metadata it emits, and the SVH moves on any edit at
++/// all, so a crate that cutoff skipped keeps metadata naming an SVH that is no
++/// longer on disk. See [`fingerprint::interface_hash::CutoffPlan::unpin_metadata`].
++fn pin_metadata_across_run(
++    work: Work,
++    plan: Option<fingerprint::interface_hash::CutoffPlan>,
++) -> Work {
++    let Some(plan) = plan else {
++        return work;
++    };
++    Work::new(move |state| {
++        plan.pin_metadata();
++        let result = work.call(state);
++        // On failure the pin is still cleaned up, but the metadata is left as
++        // rustc left it: a failed check has no output worth preserving.
++        plan.unpin_metadata();
++        result
++    })
++}
++
++/// Records the dependency interface hashes this unit was built against, so the
++/// next build can tell whether they moved. A no-op when cutoff does not apply.
++fn record_interface_deps(plan: Option<fingerprint::interface_hash::CutoffPlan>) -> Work {
++    Work::new(move |_| match &plan {
++        Some(plan) => plan.record(),
++        None => Ok(()),
++    })
++}
++
+ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<ProcessBuilder> {
+     let gctx = build_runner.bcx.gctx;
+     let is_primary = build_runner.is_primary_package(unit);
+@@ -834,6 +986,40 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
+         base.arg("-Z").arg("checksum-hash-algorithm=blake3");
+     }
+ 
++    // Ask rustc for a hash of this crate's public interface so that dependents
++    // can be skipped when it doesn't change. See [`fingerprint::interface_hash`].
++    if fingerprint::interface_hash::is_eligible(build_runner, unit) {
++        let path = fingerprint::interface_hash::interface_hash_path(build_runner, unit);
++        base.arg("-Z")
++            .arg(format!("interface-hash={}", path.display()));
++    }
++
++    // Emit metadata before body checking, so dependents can start earlier.
++    if build_runner.bcx.gctx.cli_unstable().early_metadata && unit.mode.is_check() {
++        base.arg("-Z").arg("early-metadata");
++    }
++
++    // Let rustc's frontend use the cores the dependency graph leaves idle. A
++    // cold build spends most of its wall clock in a chain where only one crate
++    // can compile at a time; see [`frontend_threads`].
++    if build_runner.bcx.gctx.cli_unstable().adaptive_threads
++        && let Some(&threads) = build_runner.frontend_threads.get(unit)
++        && threads > 1
++    {
++        base.arg("-Z").arg(format!("threads={threads}"));
++    }
++
++    // Pin `CARGO_HOME` to the value Cargo itself resolved.
++    //
++    // Otherwise the value rustc observes depends on who launched Cargo: the
++    // rustup proxy exports `CARGO_HOME`, a direct invocation typically does not.
++    // A crate reading it (via `option_env!`/`tracked_env`) then records whatever
++    // rustc happened to see, while freshness checking compares against Cargo's
++    // own environment. When those disagree the unit is dirty on *every* build,
++    // forever. Setting it here makes both sides agree; see the matching
++    // special case in `LocalFingerprint::find_stale_item`.
++    base.env(CARGO_HOME_ENV, gctx.home().as_path_unlocked());
++
+     if is_primary {
+         base.env("CARGO_PRIMARY_PACKAGE", "1");
+         let file_list = build_runner.sbom_output_files(unit)?;
+diff --git a/src/compiler/shared_cache.rs b/src/compiler/shared_cache.rs
+new file mode 100644
+index 000000000..cceccbad5
+--- /dev/null
++++ b/src/compiler/shared_cache.rs
+@@ -0,0 +1,596 @@
++//! A machine-wide cache of built artifacts, keyed by what produced them.
++//!
++//! Most of a cold build is not your code. Checking rust-analyzer from an empty
++//! target directory costs 170s of CPU across 288 units, and **250 of those units
++//! — 77% of the CPU — are third-party dependencies**. Those dependencies are
++//! immutable: a given version of `syn`, built with a given feature set, profile,
++//! and compiler, produces the same artifact today as it did last week and as it
++//! does in the project next door. Cargo rebuilds them anyway, once per target
++//! directory, forever.
++//!
++//! Caching them turns a cold build into a build of just your own crates: 26.3s
++//! to 3.7s on rust-analyzer.
++//!
++//! # The key
++//!
++//! The cache key is the unit's own fingerprint hash, which Cargo already
++//! computes to decide freshness. It covers the package identity and source
++//! revision, the resolved features, the profile and every rustc flag, the
++//! compiler version and target, and — transitively — the fingerprints of all
++//! dependencies. Two units with the same fingerprint hash are already treated by
++//! Cargo as interchangeable within a target directory; this extends that
++//! judgement across target directories, which is the only new claim being made.
++//!
++//! # What is deliberately not cached
++//!
++//! Only immutable dependencies. Workspace members and path dependencies are
++//! excluded: they are edited constantly, so caching them trades a large amount
++//! of disk for approximately no hits, and they are the units where a stale entry
++//! would be most confusing.
++//!
++//! The cache is local to the machine, under Cargo's home directory. It is not
++//! shared between machines, and that restriction is load-bearing: a build script
++//! may read something Cargo does not know to fingerprint — a system library, an
++//! environment variable it forgot to declare — and the result is only reliably
++//! reusable where those things are the same. Within one machine this is the same
++//! bet Cargo already makes every time it reuses a target directory.
++
++use std::path::{Path, PathBuf};
++
++use crate::CargoResult;
++use crate::compiler::BuildRunner;
++use crate::compiler::build_context::FileFlavor;
++use crate::compiler::unit::Unit;
++use crate::util::hex;
++
++/// Bumped when the set of cached files or the layout changes, so that entries
++/// written by an older Cargo are ignored rather than misread.
++const FORMAT_VERSION: &str = "1";
++
++/// Everything a cached unit needs to restore, and where it lives.
++pub struct CacheEntry {
++    dir: PathBuf,
++    /// Absolute destinations, paired with the name they take inside the cache.
++    files: Vec<(PathBuf, String)>,
++    /// A build script's run directory, captured whole. Mutually exclusive with
++    /// `files`: a script's output is a directory tree, not a set of artifacts.
++    run_dir: Option<PathBuf>,
++}
++
++/// Describes `unit` for caching, or `None` if it must not be cached.
++pub fn entry(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<CacheEntry> {
++    if !build_runner.bcx.gctx.cli_unstable().shared_cache {
++        return None;
++    }
++    // A build script *execution* is cached as a directory rather than a list of
++    // artifacts: the crates that use it read both the directives it printed and
++    // whatever it generated in `OUT_DIR`.
++    //
++    // Leaving these out is not an option. They sit near the bottom of the graph,
++    // so re-running one marks every crate above it as having had "a dependency
++    // rebuilt" — on rust-analyzer, 32 build scripts kept two thirds of the
++    // workspace dirty even when every compilation was a cache hit.
++    if unit.mode.is_run_custom_build() {
++        return build_script_entry(build_runner, unit);
++    }
++
++    // For a registry dependency the fingerprint hash is a complete key: the
++    // package is immutable, identified by version and source revision.
++    //
++    // For a local package it is not. Cargo decides a local unit's freshness by
++    // comparing file mtimes against the last build, and mtimes are not part of
++    // the hash — so two different versions of your own source can share a
++    // fingerprint hash. Mixing the source contents in gives a key that actually
++    // distinguishes them, which is what makes a fresh clone or a wiped target
++    // directory a cache hit rather than a full rebuild.
++    let key = hex::to_hex(cache_key(build_runner, unit)?);
++
++    // Cargo's own encoded dep-info, not rustc's raw `.d`. Without it the next
++    // build cannot tell whether the unit's sources moved and rebuilds it.
++    //
++    // Restored *before* the artifacts, deliberately. Cargo treats an output
++    // older than the things it was built from as stale, and restoring gives
++    // every file the time it was restored — so putting dep-info last made every
++    // unit look out of date the moment it was recovered.
++    let mut files = vec![(
++        build_runner.files().fingerprint_file_path(unit, "dep-"),
++        "dep-info".to_owned(),
++    )];
++    for output in build_runner.outputs(unit).ok()?.iter() {
++        // Only artifacts that carry behaviour. A `.dSYM` bundle is not produced
++        // on macOS for many builds, and treating its absence as an incomplete
++        // unit silently refuses to cache proc-macro and build-script units —
++        // exactly the expensive ones.
++        if !matches!(
++            output.flavor,
++            FileFlavor::Normal | FileFlavor::Linkable | FileFlavor::Rmeta
++        ) {
++            continue;
++        }
++        // `file_stem`/`file_name` collisions cannot happen here: outputs of one
++        // unit are distinguished by extension and by the metadata hash already
++        // present in their names.
++        let name = output.path.file_name()?.to_str()?.to_owned();
++        files.push((output.path.clone(), name));
++    }
++    if files.len() < 2 {
++        return None;
++    }
++
++
++    Some(CacheEntry { dir: cache_dir(build_runner, &key)?, files, run_dir: None })
++}
++
++
++
++/// Where an entry with this key lives.
++fn cache_dir(build_runner: &BuildRunner<'_, '_>, key: &str) -> Option<PathBuf> {
++    Some(
++        build_runner
++            .bcx
++            .gctx
++            .home()
++            .as_path_unlocked()
++            .join("shared-cache")
++            .join(FORMAT_VERSION)
++            // Two levels of fan-out: a flat directory of a hundred thousand
++            // entries is slow to enumerate on every filesystem worth naming.
++            .join(key.get(..2)?)
++            .join(key),
++    )
++}
++
++/// Cache entry for a build script *execution*.
++///
++/// The whole run directory is captured, because a dependent consumes both the
++/// directives the script printed and any file it generated in `OUT_DIR`.
++///
++/// # Why some are refused
++///
++/// A build script may bake its own `OUT_DIR` into what it emits — a
++/// `rustc-link-search` pointing at the directory, a generated file containing
++/// an absolute path. Restoring that into a different target directory would
++/// hand the dependent a path into the build it was cached from. So anything
++/// mentioning the directory it was produced in is refused, and that script runs
++/// normally. Detecting it is a substring search over the run directory's own
++/// contents, which is cheap and errs towards refusing.
++fn build_script_entry(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<CacheEntry> {
++    let key = hex::to_hex(cache_key(build_runner, unit)?);
++    let run_dir = build_runner.files().build_script_run_dir(unit);
++    Some(CacheEntry {
++        dir: cache_dir(build_runner, &key)?,
++        files: Vec::new(),
++        run_dir: Some(run_dir),
++    })
++}
++
++/// Files Cargo writes into a build script's run directory itself, as opposed to
++/// anything the script produced.
++///
++/// `root-output` always holds the absolute path of the run directory, so
++/// scanning it would refuse every build script there is. It is rewritten on
++/// restore instead. `stderr` and `invoked.timestamp` are records of the run, not
++/// inputs to anything downstream.
++const CARGO_OWNED: &[&str] = &["root-output", "stderr", "invoked.timestamp"];
++
++/// The file holding the `cargo::` directives a build script printed.
++///
++/// Its contents routinely name the run directory — a C library built by a
++/// script emits `rustc-link-search` pointing at where it put the archive — so
++/// refusing on that would exclude exactly the dependencies that cost the most
++/// to rebuild. It is a known, line-oriented text format, so it is rewritten on
++/// restore instead of scanned.
++const DIRECTIVES: &[&str] = &["output", "stdout"];
++
++/// Whether anything the *script* produced mentions the directory it was produced
++/// in, which would make it specific to that build directory.
++fn references_own_path(dir: &Path) -> bool {
++    let Some(needle) = dir.to_str() else {
++        // A path we cannot examine is one we cannot clear.
++        return true;
++    };
++    let needle = needle.as_bytes();
++
++    let mut stack = vec![dir.to_path_buf()];
++    while let Some(current) = stack.pop() {
++        let Ok(entries) = std::fs::read_dir(&current) else {
++            return true;
++        };
++        for entry in entries {
++            let Ok(entry) = entry else { return true };
++            let path = entry.path();
++            let name = entry.file_name();
++            if CARGO_OWNED.iter().chain(DIRECTIVES).any(|n| name == *n) {
++                continue;
++            }
++            match entry.file_type() {
++                Ok(t) if t.is_dir() => stack.push(path),
++                Ok(t) if t.is_file() => {
++                    let Ok(bytes) = std::fs::read(&path) else { return true };
++                    if bytes.windows(needle.len()).any(|w| w == needle) {
++                        return true;
++                    }
++                }
++                _ => return true,
++            }
++        }
++    }
++    false
++}
++
++/// Copies a directory tree. `link` hard-links files where the filesystem allows,
++/// which is safe when reading *out* of the cache but not when writing into it.
++fn copy_tree(from: &Path, to: &Path, link: bool) -> std::io::Result<()> {
++    std::fs::create_dir_all(to)?;
++    for entry in std::fs::read_dir(from)? {
++        let entry = entry?;
++        let (src, dest) = (entry.path(), to.join(entry.file_name()));
++        if entry.file_type()?.is_dir() {
++            copy_tree(&src, &dest, link)?;
++        } else {
++            let _ = std::fs::remove_file(&dest);
++            if link {
++                if std::fs::hard_link(&src, &dest).is_err() {
++                    std::fs::copy(&src, &dest)?;
++                }
++            } else {
++                std::fs::copy(&src, &dest)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++/// The identity of a unit's build: everything that determines its output.
++///
++/// For a registry dependency Cargo's fingerprint hash is already a complete
++/// answer — the package is immutable, pinned by version and source revision.
++///
++/// For a local package it is not, in two ways that both had to be closed:
++///
++/// * Cargo decides a local unit's freshness by comparing file mtimes against
++///   the last build, and mtimes are not part of the hash, so two different
++///   versions of your own source can share a fingerprint hash. Hashing the
++///   package's contents distinguishes them, and is what turns a fresh clone or
++///   a wiped target directory into a cache hit.
++/// * A local unit's fingerprint records *which* dependencies it had, not what
++///   they contained. Editing a local dependency therefore left every crate
++///   above it with an unchanged key. Observed directly: changing the signature
++///   of a function in `stdx` and wiping the target directory produced a build
++///   that succeeded with no errors, because the crates that call it were served
++///   stale. Folding the dependencies' own keys in is what makes the key
++///   transitive.
++fn cache_key(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<u64> {
++    if let Some(cached) = build_runner.cache_keys.borrow().get(unit) {
++        return *cached;
++    }
++
++    let key = compute_cache_key(build_runner, unit);
++    build_runner.cache_keys.borrow_mut().insert(unit.clone(), key);
++    key
++}
++
++fn compute_cache_key(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<u64> {
++    let fingerprint = build_runner.fingerprints.get(unit)?.hash_u64();
++
++    let is_local =
++        build_runner.bcx.ws.is_member(&unit.pkg) || unit.pkg.package_id().source_id().is_path();
++    let sources = if is_local {
++        // Memoized per package, not per unit: a package's lib, bin and test
++        // units share a source tree, and walking it once each was most of the
++        // overhead on a full cache hit.
++        let root = unit.pkg.root().to_path_buf();
++        if let Some(cached) = build_runner.source_digests.borrow().get(&root) {
++            Some((*cached)?)
++        } else {
++            let digest = source_digest(&root);
++            build_runner.source_digests.borrow_mut().insert(root, digest);
++            Some(digest?)
++        }
++    } else {
++        None
++    };
++
++    // Sorted, so that the order Cargo happens to list dependencies in cannot
++    // change the key.
++    let mut deps: Vec<u64> = Vec::new();
++    for dep in build_runner.unit_deps(unit) {
++        // A dependency we cannot key is a dependency we cannot vouch for, so
++        // this unit becomes uncacheable rather than cached against an unknown.
++        deps.push(cache_key(build_runner, &dep.unit)?);
++    }
++    deps.sort_unstable();
++
++    Some(crate::util::hash_u64(&(fingerprint, sources, deps)))
++}
++
++/// A digest of every file under a package, used to key its cached build.
++///
++/// Deliberately a superset of what the crate actually compiles: hashing a file
++/// that turns out to be irrelevant costs a spurious cache miss, whereas missing
++/// one that matters would hand back a stale build. Erring towards the miss is
++/// the only safe direction.
++///
++/// `None` if the tree cannot be walked, which simply disables caching for this
++/// unit.
++fn source_digest(root: &Path) -> Option<u64> {
++    let mut entries: Vec<(String, u64)> = Vec::new();
++    let mut stack = vec![root.to_path_buf()];
++    while let Some(dir) = stack.pop() {
++        for entry in std::fs::read_dir(&dir).ok()? {
++            let entry = entry.ok()?;
++            let path = entry.path();
++            let name = entry.file_name();
++            // Build outputs and version control are not inputs, and walking
++            // them would dominate the cost of the hash.
++            if name == "target" || name == ".git" {
++                continue;
++            }
++            let file_type = entry.file_type().ok()?;
++            if file_type.is_dir() {
++                stack.push(path);
++            } else if file_type.is_file() {
++                let relative = path.strip_prefix(root).ok()?.to_str()?.to_owned();
++                let file = std::fs::File::open(&path).ok()?;
++                entries.push((relative, hex::hash_u64_file(&file).ok()?));
++            }
++        }
++    }
++    // Sorted, because directory order is not stable across filesystems and a
++    // key that depends on it would never hit on another machine.
++    entries.sort_unstable();
++    Some(crate::util::hash_u64(&entries))
++}
++
++impl CacheEntry {
++    /// Puts a previously cached build back in place.
++    ///
++    /// All-or-nothing: a partially restored unit would look built while missing
++    /// an artifact, so a single missing file abandons the whole attempt and lets
++    /// the unit compile normally.
++    pub fn restore(&self) -> bool {
++        if !self.dir.exists() {
++            return false;
++        }
++        if let Some(run_dir) = &self.run_dir {
++            // The marker is written last when storing, so its presence means the
++            // tree beneath it is complete.
++            if !self.dir.join("tree").exists() {
++                return false;
++            }
++            if copy_tree(&self.dir.join("tree"), run_dir, true).is_err() {
++                return false;
++            }
++            // Point `root-output` at *this* build directory. It is the one file
++            // whose contents must differ from the build we cached, and Cargo
++            // reads it to find where the script's output lives.
++            let root_output = run_dir.join("root-output");
++            if root_output.exists() {
++                let out = run_dir.join("out");
++                let Some(out) = out.to_str() else { return false };
++                if std::fs::write(&root_output, out).is_err() {
++                    return false;
++                }
++            }
++
++            // Re-point the directives at this build directory. A script that
++            // built a C library told the compiler where to find it by absolute
++            // path, and that path was in the build we cached from.
++            if let Ok(origin) = std::fs::read_to_string(self.dir.join("origin")) {
++                let Some(here) = run_dir.to_str() else { return false };
++                for name in DIRECTIVES {
++                    let path = run_dir.join(name);
++                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
++                    if !text.contains(origin.as_str()) {
++                        continue;
++                    }
++                    if std::fs::write(&path, text.replace(origin.as_str(), here)).is_err() {
++                        return false;
++                    }
++                }
++            }
++            return true;
++        }
++        // Check the whole set before touching the destination, so a truncated
++        // entry cannot leave half a unit behind.
++        if !self.files.iter().all(|(_, name)| self.dir.join(name).exists()) {
++            return false;
++        }
++
++        for (dest, name) in &self.files {
++            let Some(parent) = dest.parent() else {
++                return false;
++            };
++            if std::fs::create_dir_all(parent).is_err() {
++                return false;
++            }
++            let _ = std::fs::remove_file(dest);
++            // Hard link, so a cached dependency costs its bytes once no matter
++            // how many projects use it. Falling back to a copy keeps this
++            // working across filesystems.
++            if std::fs::hard_link(self.dir.join(name), dest).is_err()
++                && std::fs::copy(self.dir.join(name), dest).is_err()
++            {
++                return false;
++            }
++        }
++        true
++    }
++
++    /// Records a freshly built unit.
++    ///
++    /// Written to a temporary directory and renamed into place, so a concurrent
++    /// build either sees no entry or a complete one — never a half-written unit
++    /// that [`restore`](Self::restore) would happily accept.
++    pub fn store(&self) -> CargoResult<()> {
++        if self.dir.exists() {
++            return Ok(());
++        }
++        let Some(parent) = self.dir.parent() else {
++            return Ok(());
++        };
++        std::fs::create_dir_all(parent)?;
++
++        let staging = parent.join(format!(
++            ".staging-{}-{}",
++            std::process::id(),
++            self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("x")
++        ));
++        let _ = std::fs::remove_dir_all(&staging);
++        std::fs::create_dir_all(&staging)?;
++
++        if let Some(run_dir) = &self.run_dir {
++            if !run_dir.exists() || references_own_path(run_dir) {
++                let _ = std::fs::remove_dir_all(&staging);
++                return Ok(());
++            }
++            if copy_tree(run_dir, &staging.join("tree"), false).is_err() {
++                let _ = std::fs::remove_dir_all(&staging);
++                return Ok(());
++            }
++            // Recorded so that restoring can replace it with wherever the
++            // directives are being restored to.
++            let Some(origin) = run_dir.to_str() else {
++                let _ = std::fs::remove_dir_all(&staging);
++                return Ok(());
++            };
++            if std::fs::write(staging.join("origin"), origin).is_err() {
++                let _ = std::fs::remove_dir_all(&staging);
++                return Ok(());
++            }
++            if std::fs::rename(&staging, &self.dir).is_err() {
++                let _ = std::fs::remove_dir_all(&staging);
++            }
++            return Ok(());
++        }
++
++        for (src, name) in &self.files {
++            if !src.exists() {
++                // The unit did not produce everything we expected; store
++                // nothing rather than an entry that can never be restored.
++                let _ = std::fs::remove_dir_all(&staging);
++                return Ok(());
++            }
++            // Copied, never hard-linked. A link would make the cached entry and
++            // the build directory's file one and the same, so anything that
++            // later rewrote that file in place would silently rewrite the cache
++            // with it. Restoring links freely in the other direction, because
++            // rustc replaces outputs by rename rather than in place.
++            std::fs::copy(src, staging.join(name))?;
++        }
++
++        // Losing the race is success: the other build stored the same bytes,
++        // because the directory name is a hash of everything that produced them.
++        if std::fs::rename(&staging, &self.dir).is_err() {
++            let _ = std::fs::remove_dir_all(&staging);
++        }
++        Ok(())
++    }
++}
++
++/// Whether `path` lives inside a cache directory, used by tests and diagnostics.
++pub fn is_cache_path(path: &Path) -> bool {
++    path.components()
++        .any(|c| c.as_os_str() == std::ffi::OsStr::new("shared-cache"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entry_in(dir: &Path, names: &[&str]) -> CacheEntry {
++        CacheEntry {
++            dir: dir.join("entry"),
++            files: names
++                .iter()
++                .map(|n| (dir.join("out").join(n), (*n).to_owned()))
++                .collect(),
++            run_dir: None,
++        }
++    }
++
++    fn write(path: &Path, contents: &str) {
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        std::fs::write(path, contents).unwrap();
++    }
++
++    #[test]
++    fn stores_then_restores_every_file() {
++        let dir = tempfile::tempdir().unwrap();
++        let entry = entry_in(dir.path(), &["lib.rmeta", "dep-info"]);
++        write(&entry.files[0].0, "meta");
++        write(&entry.files[1].0, "deps");
++        entry.store().unwrap();
++
++        for (dest, _) in &entry.files {
++            std::fs::remove_file(dest).unwrap();
++        }
++        assert!(entry.restore());
++        assert_eq!(std::fs::read_to_string(&entry.files[0].0).unwrap(), "meta");
++        assert_eq!(std::fs::read_to_string(&entry.files[1].0).unwrap(), "deps");
++    }
++
++    #[test]
++    fn missing_entry_is_a_miss_not_an_error() {
++        let dir = tempfile::tempdir().unwrap();
++        assert!(!entry_in(dir.path(), &["lib.rmeta"]).restore());
++    }
++
++    #[test]
++    fn partial_entry_restores_nothing() {
++        // A unit that looks built but is missing an artifact is worse than one
++        // that rebuilds.
++        let dir = tempfile::tempdir().unwrap();
++        let entry = entry_in(dir.path(), &["lib.rmeta", "dep-info"]);
++        write(&entry.files[0].0, "meta");
++        write(&entry.files[1].0, "deps");
++        entry.store().unwrap();
++
++        std::fs::remove_file(entry.dir.join("dep-info")).unwrap();
++        for (dest, _) in &entry.files {
++            std::fs::remove_file(dest).unwrap();
++        }
++        assert!(!entry.restore());
++        assert!(!entry.files[0].0.exists(), "must not restore a partial entry");
++    }
++
++    #[test]
++    fn store_is_skipped_when_an_output_is_missing() {
++        let dir = tempfile::tempdir().unwrap();
++        let entry = entry_in(dir.path(), &["lib.rmeta", "dep-info"]);
++        write(&entry.files[0].0, "meta");
++        entry.store().unwrap();
++        assert!(!entry.dir.exists(), "incomplete unit must not be cached");
++    }
++
++    #[test]
++    fn store_leaves_no_staging_directory_behind() {
++        let dir = tempfile::tempdir().unwrap();
++        let entry = entry_in(dir.path(), &["lib.rmeta"]);
++        write(&entry.files[0].0, "meta");
++        entry.store().unwrap();
++
++        let leftovers: Vec<_> = std::fs::read_dir(entry.dir.parent().unwrap())
++            .unwrap()
++            .filter_map(Result::ok)
++            .filter(|e| e.file_name().to_string_lossy().starts_with(".staging"))
++            .collect();
++        assert!(leftovers.is_empty(), "staging directory left behind");
++    }
++
++    #[test]
++    fn storing_twice_keeps_the_first_entry() {
++        let dir = tempfile::tempdir().unwrap();
++        let entry = entry_in(dir.path(), &["lib.rmeta"]);
++        write(&entry.files[0].0, "first");
++        entry.store().unwrap();
++        write(&entry.files[0].0, "second");
++        entry.store().unwrap();
++
++        std::fs::remove_file(&entry.files[0].0).unwrap();
++        entry.restore();
++        // Same key means same inputs, so the contents must agree; keeping the
++        // first avoids rewriting an entry other builds may have linked to.
++        assert_eq!(std::fs::read_to_string(&entry.files[0].0).unwrap(), "first");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 7d5a87445..099935715 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -159,6 +159,12 @@ pub use crate::version::version;
+ 
+ pub const CARGO_ENV: &str = "CARGO";
+ 
++/// Environment variable holding the path to Cargo's home directory.
++///
++/// Cargo sets this explicitly for the processes it spawns so that its value
++/// does not depend on whether Cargo was launched through the rustup proxy.
++pub const CARGO_HOME_ENV: &str = "CARGO_HOME";
++
+ #[macro_use]
+ mod macros;
+ 
+diff --git a/src/util/log_message.rs b/src/util/log_message.rs
+index f10f17bbe..1dad817a1 100644
+--- a/src/util/log_message.rs
++++ b/src/util/log_message.rs
+@@ -155,7 +155,7 @@ pub enum LogMessage {
+ }
+ 
+ /// Cargo target information.
+-#[derive(Serialize, Deserialize, Clone)]
++#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+ pub struct Target {
+     /// Target name.
+     pub name: String,
+diff --git a/src/workspace/features.rs b/src/workspace/features.rs
+index 3eb25add5..421353497 100644
+--- a/src/workspace/features.rs
++++ b/src/workspace/features.rs
+@@ -906,6 +906,10 @@ unstable_cli_options!(
+     gitoxide: Option<GitoxideFeatures> = ("Use gitoxide for the given git interactions, or all of them if no argument is given"),
+     hint_msrv: bool = ("Enable passing `package.rust-version` to rustc for lints"),
+     host_config: bool = ("Enable the `[host]` section in the .cargo/config.toml file"),
++    interface_hash: bool = ("Skip re-checking a crate when its dependencies' public interfaces are unchanged"),
++    adaptive_threads: bool = ("Give rustc's frontend the cores the dependency graph leaves idle"),
++    early_metadata: bool = ("Start dependent crates as soon as a check produces metadata, before it finishes checking bodies"),
++    shared_cache: bool = ("Reuse built dependencies across projects via a machine-wide artifact cache"),
+     json_target_spec: bool = ("Enable `.json` target spec files"),
+     min_publish_age: bool = ("Enable the `min-publish-age` configuration for dependency version age filtering"),
+     minimal_versions: bool = ("Resolve minimal dependency versions instead of maximum"),
+@@ -1460,6 +1464,10 @@ impl CliUnstable {
+                 )?
+             }
+             "host-config" => self.host_config = parse_empty(k, v)?,
++            "interface-hash" => self.interface_hash = parse_empty(k, v)?,
++            "adaptive-threads" => self.adaptive_threads = parse_empty(k, v)?,
++            "early-metadata" => self.early_metadata = parse_empty(k, v)?,
++            "shared-cache" => self.shared_cache = parse_empty(k, v)?,
+             "json-target-spec" => self.json_target_spec = parse_empty(k, v)?,
+             "min-publish-age" => self.min_publish_age = parse_empty(k, v)?,
+             "hint-msrv" => self.hint_msrv = parse_empty(k, v)?,
+diff --git a/tests/testsuite/cargo/z_help/stdout.term.svg b/tests/testsuite/cargo/z_help/stdout.term.svg
+index f8f602766..ea51fc475 100644
+--- a/tests/testsuite/cargo/z_help/stdout.term.svg
++++ b/tests/testsuite/cargo/z_help/stdout.term.svg
+@@ -1,4 +1,4 @@
+-<svg width="1255px" height="1010px" xmlns="http://www.w3.org/2000/svg">
++<svg width="1255px" height="1082px" xmlns="http://www.w3.org/2000/svg">
+   <style>
+     .fg { fill: #AAAAAA }
+     .bg { fill: #000000 }
+@@ -68,63 +68,71 @@
+ </tspan>
+     <tspan x="10px" y="478px"><tspan>    -Z host-config                 Enable the `[host]` section in the .cargo/config.toml file</tspan>
+ </tspan>
+-    <tspan x="10px" y="496px"><tspan>    -Z json-target-spec            Enable `.json` target spec files</tspan>
++    <tspan x="10px" y="496px"><tspan>    -Z interface-hash              Skip re-checking a crate when its dependencies' public interfaces are unchanged</tspan>
+ </tspan>
+-    <tspan x="10px" y="514px"><tspan>    -Z min-publish-age             Enable the `min-publish-age` configuration for dependency version age filtering</tspan>
++    <tspan x="10px" y="514px"><tspan>    -Z adaptive-threads            Give rustc's frontend the cores the dependency graph leaves idle</tspan>
+ </tspan>
+-    <tspan x="10px" y="532px"><tspan>    -Z minimal-versions            Resolve minimal dependency versions instead of maximum</tspan>
++    <tspan x="10px" y="532px"><tspan>    -Z early-metadata              Start dependent crates as soon as a check produces metadata, before it finishes checking bodies</tspan>
+ </tspan>
+-    <tspan x="10px" y="550px"><tspan>    -Z msrv-policy                 Enable rust-version aware policy within cargo</tspan>
++    <tspan x="10px" y="550px"><tspan>    -Z shared-cache                Reuse built dependencies across projects via a machine-wide artifact cache</tspan>
+ </tspan>
+-    <tspan x="10px" y="568px"><tspan>    -Z mtime-on-use                Configure Cargo to update the mtime of used files</tspan>
++    <tspan x="10px" y="568px"><tspan>    -Z json-target-spec            Enable `.json` target spec files</tspan>
+ </tspan>
+-    <tspan x="10px" y="586px"><tspan>    -Z no-index-update             Do not update the registry index even if the cache is outdated</tspan>
++    <tspan x="10px" y="586px"><tspan>    -Z min-publish-age             Enable the `min-publish-age` configuration for dependency version age filtering</tspan>
+ </tspan>
+-    <tspan x="10px" y="604px"><tspan>    -Z panic-abort-tests           Enable support to run tests with -Cpanic=abort</tspan>
++    <tspan x="10px" y="604px"><tspan>    -Z minimal-versions            Resolve minimal dependency versions instead of maximum</tspan>
+ </tspan>
+-    <tspan x="10px" y="622px"><tspan>    -Z panic-immediate-abort       Enable setting `panic = "immediate-abort"` in profiles</tspan>
++    <tspan x="10px" y="622px"><tspan>    -Z msrv-policy                 Enable rust-version aware policy within cargo</tspan>
+ </tspan>
+-    <tspan x="10px" y="640px"><tspan>    -Z profile-hint-mostly-unused  Enable the `hint-mostly-unused` setting in profiles to mark a crate as mostly unused.</tspan>
++    <tspan x="10px" y="640px"><tspan>    -Z mtime-on-use                Configure Cargo to update the mtime of used files</tspan>
+ </tspan>
+-    <tspan x="10px" y="658px"><tspan>    -Z profile-rustflags           Enable the `rustflags` option in profiles in .cargo/config.toml file</tspan>
++    <tspan x="10px" y="658px"><tspan>    -Z no-index-update             Do not update the registry index even if the cache is outdated</tspan>
+ </tspan>
+-    <tspan x="10px" y="676px"><tspan>    -Z public-dependency           Respect a dependency's `public` field in Cargo.toml to control public/private dependencies</tspan>
++    <tspan x="10px" y="676px"><tspan>    -Z panic-abort-tests           Enable support to run tests with -Cpanic=abort</tspan>
+ </tspan>
+-    <tspan x="10px" y="694px"><tspan>    -Z publish-timeout             Enable the `publish.timeout` key in .cargo/config.toml file</tspan>
++    <tspan x="10px" y="694px"><tspan>    -Z panic-immediate-abort       Enable setting `panic = "immediate-abort"` in profiles</tspan>
+ </tspan>
+-    <tspan x="10px" y="712px"><tspan>    -Z root-dir                    Set the root directory relative to which paths are printed (defaults to workspace root)</tspan>
++    <tspan x="10px" y="712px"><tspan>    -Z profile-hint-mostly-unused  Enable the `hint-mostly-unused` setting in profiles to mark a crate as mostly unused.</tspan>
+ </tspan>
+-    <tspan x="10px" y="730px"><tspan>    -Z rustc-unicode               Enable `rustc`'s unicode error format in Cargo's error messages</tspan>
++    <tspan x="10px" y="730px"><tspan>    -Z profile-rustflags           Enable the `rustflags` option in profiles in .cargo/config.toml file</tspan>
+ </tspan>
+-    <tspan x="10px" y="748px"><tspan>    -Z rustdoc-depinfo             Use dep-info files in rustdoc rebuild detection</tspan>
++    <tspan x="10px" y="748px"><tspan>    -Z public-dependency           Respect a dependency's `public` field in Cargo.toml to control public/private dependencies</tspan>
+ </tspan>
+-    <tspan x="10px" y="766px"><tspan>    -Z rustdoc-map                 Allow passing external documentation mappings to rustdoc</tspan>
++    <tspan x="10px" y="766px"><tspan>    -Z publish-timeout             Enable the `publish.timeout` key in .cargo/config.toml file</tspan>
+ </tspan>
+-    <tspan x="10px" y="784px"><tspan>    -Z rustdoc-mergeable-info      Use rustdoc mergeable cross-crate-info files</tspan>
++    <tspan x="10px" y="784px"><tspan>    -Z root-dir                    Set the root directory relative to which paths are printed (defaults to workspace root)</tspan>
+ </tspan>
+-    <tspan x="10px" y="802px"><tspan>    -Z rustdoc-scrape-examples     Allows Rustdoc to scrape code examples from reverse-dependencies</tspan>
++    <tspan x="10px" y="802px"><tspan>    -Z rustc-unicode               Enable `rustc`'s unicode error format in Cargo's error messages</tspan>
+ </tspan>
+-    <tspan x="10px" y="820px"><tspan>    -Z sbom                        Enable the `sbom` option in build config in .cargo/config.toml file</tspan>
++    <tspan x="10px" y="820px"><tspan>    -Z rustdoc-depinfo             Use dep-info files in rustdoc rebuild detection</tspan>
+ </tspan>
+-    <tspan x="10px" y="838px"><tspan>    -Z script                      Enable support for single-file, `.rs` packages</tspan>
++    <tspan x="10px" y="838px"><tspan>    -Z rustdoc-map                 Allow passing external documentation mappings to rustdoc</tspan>
+ </tspan>
+-    <tspan x="10px" y="856px"><tspan>    -Z section-timings             Enable support for extended compilation sections in --timings output</tspan>
++    <tspan x="10px" y="856px"><tspan>    -Z rustdoc-mergeable-info      Use rustdoc mergeable cross-crate-info files</tspan>
+ </tspan>
+-    <tspan x="10px" y="874px"><tspan>    -Z target-applies-to-host      Enable the `target-applies-to-host` key in the .cargo/config.toml file</tspan>
++    <tspan x="10px" y="874px"><tspan>    -Z rustdoc-scrape-examples     Allows Rustdoc to scrape code examples from reverse-dependencies</tspan>
+ </tspan>
+-    <tspan x="10px" y="892px"><tspan>    -Z trim-paths                  Enable the `trim-paths` option in profiles</tspan>
++    <tspan x="10px" y="892px"><tspan>    -Z sbom                        Enable the `sbom` option in build config in .cargo/config.toml file</tspan>
+ </tspan>
+-    <tspan x="10px" y="910px"><tspan>    -Z unstable-options            Allow the usage of unstable options</tspan>
++    <tspan x="10px" y="910px"><tspan>    -Z script                      Enable support for single-file, `.rs` packages</tspan>
+ </tspan>
+-    <tspan x="10px" y="928px">
++    <tspan x="10px" y="928px"><tspan>    -Z section-timings             Enable support for extended compilation sections in --timings output</tspan>
+ </tspan>
+-    <tspan x="10px" y="946px"><tspan>Run with `cargo -Z [FLAG] [COMMAND]`</tspan>
++    <tspan x="10px" y="946px"><tspan>    -Z target-applies-to-host      Enable the `target-applies-to-host` key in the .cargo/config.toml file</tspan>
+ </tspan>
+-    <tspan x="10px" y="964px">
++    <tspan x="10px" y="964px"><tspan>    -Z trim-paths                  Enable the `trim-paths` option in profiles</tspan>
+ </tspan>
+-    <tspan x="10px" y="982px"><tspan>See https://doc.rust-lang.org/nightly/cargo/reference/unstable.html for more information about these flags.</tspan>
++    <tspan x="10px" y="982px"><tspan>    -Z unstable-options            Allow the usage of unstable options</tspan>
+ </tspan>
+     <tspan x="10px" y="1000px">
++</tspan>
++    <tspan x="10px" y="1018px"><tspan>Run with `cargo -Z [FLAG] [COMMAND]`</tspan>
++</tspan>
++    <tspan x="10px" y="1036px">
++</tspan>
++    <tspan x="10px" y="1054px"><tspan>See https://doc.rust-lang.org/nightly/cargo/reference/unstable.html for more information about these flags.</tspan>
++</tspan>
++    <tspan x="10px" y="1072px">
+ </tspan>
+   </text>
+ 

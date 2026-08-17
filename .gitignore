@@ -1,0 +1,3 @@
+# Benchmark scratch: cloned projects, target directories, timing logs.
+/bench/
+*.log
