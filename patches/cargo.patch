@@ -154,10 +154,10 @@ index 4bf69f658..556be037c 100644
          !parent.requires_upstream_objects()
 diff --git a/src/compiler/fingerprint/interface_hash.rs b/src/compiler/fingerprint/interface_hash.rs
 new file mode 100644
-index 000000000..b70200d68
+index 000000000..cc281234c
 --- /dev/null
 +++ b/src/compiler/fingerprint/interface_hash.rs
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,820 @@
 +//! Early cutoff: skip re-checking a unit when its dependencies' public
 +//! interfaces did not actually change.
 +//!
@@ -884,7 +884,19 @@ index 000000000..b70200d68
 +
 +    /// Simulates a rustc run: the old metadata is replaced by rename, exactly as
 +    /// rustc does, and a new interface hash is written.
++    /// Simulates a rustc run: the old metadata is replaced by rename, exactly as
++    /// rustc does, and a new interface hash is written.
++    ///
++    /// The dependency's own file is written first and its hashes recorded,
++    /// because pinning requires the dependencies to be unchanged as well as the
++    /// interface. Restoring one crate's previous metadata while a dependency
++    /// carries a new crate hash resurrects a reference to a version no longer on
++    /// disk, so a test that pinned without that condition would be asserting the
++    /// wrong behaviour.
 +    fn run_rustc(plan: &CutoffPlan, dir: &std::path::Path, metadata: &str, interface: &str) {
++        write(&dir.join("a"), "dep-unchanged");
++        plan.record().ok();
++
 +        let fresh = dir.join("fresh");
 +        write(&fresh, metadata);
 +        std::fs::rename(&fresh, &plan.rmeta[0]).unwrap();
@@ -2145,10 +2157,10 @@ index d7fa56e1c..bfb4feaff 100644
          let file_list = build_runner.sbom_output_files(unit)?;
 diff --git a/src/compiler/shared_cache.rs b/src/compiler/shared_cache.rs
 new file mode 100644
-index 000000000..cceccbad5
+index 000000000..cb4d16871
 --- /dev/null
 +++ b/src/compiler/shared_cache.rs
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,694 @@
 +//! A machine-wide cache of built artifacts, keyed by what produced them.
 +//!
 +//! Most of a cold build is not your code. Checking rust-analyzer from an empty
@@ -2206,6 +2218,9 @@ index 000000000..cceccbad5
 +    /// A build script's run directory, captured whole. Mutually exclusive with
 +    /// `files`: a script's output is a directory tree, not a set of artifacts.
 +    run_dir: Option<PathBuf>,
++    /// The package root, used to resolve the relative paths a build script
++    /// prints via `rerun-if-changed`.
++    pkg_root: Option<PathBuf>,
 +}
 +
 +/// Describes `unit` for caching, or `None` if it must not be cached.
@@ -2269,7 +2284,7 @@ index 000000000..cceccbad5
 +    }
 +
 +
-+    Some(CacheEntry { dir: cache_dir(build_runner, &key)?, files, run_dir: None })
++    Some(CacheEntry { dir: cache_dir(build_runner, &key)?, files, run_dir: None, pkg_root: None })
 +}
 +
 +
@@ -2289,6 +2304,74 @@ index 000000000..cceccbad5
 +            .join(key.get(..2)?)
 +            .join(key),
 +    )
++}
++
++/// What a build script declared it reads, paired with a digest of each.
++///
++/// A script's inputs are only known once it has run, so they cannot go into the
++/// cache key: on a cold build with an empty target directory there is no output
++/// file to read them from. The entry therefore carries them, and a restore is
++/// refused when any of them has changed since.
++///
++/// This matters because those paths routinely sit outside the package root, and
++/// nothing else in the key covers them. AuthOS stages `../lite-web-client/dist`
++/// into `OUT_DIR` and embeds the result with `include_dir!`, so a stale entry
++/// there produces a binary carrying the previous version of a web client, with
++/// no error anywhere to suggest it.
++fn watched_manifest(run_dir: &Path, pkg_root: &Path) -> Option<String> {
++    let output = ["output", "stdout"]
++        .iter()
++        .map(|n| run_dir.join(n))
++        .find(|p| p.exists())?;
++    let text = std::fs::read_to_string(output).ok()?;
++
++    let mut entries: Vec<(String, u64)> = Vec::new();
++    for line in text.lines() {
++        // Cargo accepts both the historical single colon and the current double.
++        let Some(rest) = line
++            .strip_prefix("cargo::rerun-if-changed=")
++            .or_else(|| line.strip_prefix("cargo:rerun-if-changed="))
++        else {
++            continue;
++        };
++        let path = pkg_root.join(rest);
++        let digest = if path.is_dir() {
++            source_digest(&path)
++        } else if path.is_file() {
++            std::fs::File::open(&path).ok().and_then(|f| hex::hash_u64_file(&f).ok())
++        } else {
++            // A declared path that does not exist is itself a fact worth
++            // recording, since its later appearance has to invalidate the entry.
++            Some(0)
++        };
++        entries.push((rest.to_owned(), digest?));
++    }
++    entries.sort_unstable();
++    Some(entries.iter().map(|(p, d)| format!("{d:016x} {p}\n")).collect())
++}
++
++/// Recomputes the digests in `recorded` against the filesystem as it is now.
++///
++/// Driven by the recorded list rather than by the script's current output,
++/// because the script has not run in this build and its output is whatever the
++/// cache holds. Comparing the result against `recorded` answers the only
++/// question that matters: is everything it read still what it was.
++fn watched_manifest_from(recorded: &str, pkg_root: &Path) -> Option<String> {
++    let mut entries: Vec<(String, u64)> = Vec::new();
++    for line in recorded.lines() {
++        let (_, rel) = line.split_once(' ')?;
++        let path = pkg_root.join(rel);
++        let digest = if path.is_dir() {
++            source_digest(&path)
++        } else if path.is_file() {
++            std::fs::File::open(&path).ok().and_then(|f| hex::hash_u64_file(&f).ok())
++        } else {
++            Some(0)
++        };
++        entries.push((rel.to_owned(), digest?));
++    }
++    entries.sort_unstable();
++    Some(entries.iter().map(|(p, d)| format!("{d:016x} {p}\n")).collect())
 +}
 +
 +/// Cache entry for a build script *execution*.
@@ -2312,6 +2395,7 @@ index 000000000..cceccbad5
 +        dir: cache_dir(build_runner, &key)?,
 +        files: Vec::new(),
 +        run_dir: Some(run_dir),
++        pkg_root: Some(unit.pkg.root().to_path_buf()),
 +    })
 +}
 +
@@ -2509,6 +2593,16 @@ index 000000000..cceccbad5
 +            if !self.dir.join("tree").exists() {
 +                return false;
 +            }
++            // Re-read what the script declared it depends on. The key cannot
++            // cover these, because they are unknown until the script has run.
++            let Ok(recorded) = std::fs::read_to_string(self.dir.join("watched")) else {
++                return false;
++            };
++            let Some(root) = self.pkg_root.as_deref() else { return false };
++            match watched_manifest_from(&recorded, root) {
++                Some(current) if current == recorded => {}
++                _ => return false,
++            }
 +            if copy_tree(&self.dir.join("tree"), run_dir, true).is_err() {
 +                return false;
 +            }
@@ -2609,6 +2703,21 @@ index 000000000..cceccbad5
 +                let _ = std::fs::remove_dir_all(&staging);
 +                return Ok(());
 +            }
++            // Everything the script said it reads, so a later restore can check
++            // that none of it has moved.
++            match self.pkg_root.as_deref().and_then(|root| watched_manifest(run_dir, root)) {
++                Some(manifest) => {
++                    if std::fs::write(staging.join("watched"), manifest).is_err() {
++                        let _ = std::fs::remove_dir_all(&staging);
++                        return Ok(());
++                    }
++                }
++                None => {
++                    // Unable to say what it reads, so unable to vouch for it later.
++                    let _ = std::fs::remove_dir_all(&staging);
++                    return Ok(());
++                }
++            }
 +            if std::fs::rename(&staging, &self.dir).is_err() {
 +                let _ = std::fs::remove_dir_all(&staging);
 +            }
@@ -2657,6 +2766,7 @@ index 000000000..cceccbad5
 +                .map(|n| (dir.join("out").join(n), (*n).to_owned()))
 +                .collect(),
 +            run_dir: None,
++            pkg_root: None,
 +        }
 +    }
 +
